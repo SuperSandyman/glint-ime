@@ -96,6 +96,10 @@ Layout=us
 0=Default
 PROFILE
 
+# FCITX_* overrides take precedence over XDG paths. Inheriting the host's
+# hotkeys can commit preedit unexpectedly and abort TestFrontend (SIGABRT).
+unset FCITX_CONFIG_HOME FCITX_CONFIG_DIRS FCITX_DATA_HOME FCITX_DATA_DIRS FCITX_NO_PREEDIT_APPS
+export XDG_CONFIG_DIRS="$tmp/config"
 export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
 export XDG_DATA_HOME="$tmp/data"
@@ -103,7 +107,7 @@ export XDG_CACHE_HOME="$tmp/cache"
 export XDG_RUNTIME_DIR="$tmp/run"
 export XDG_DATA_DIRS="$prefix/share:$fcitx_prefix/share"
 export FCITX_ADDON_DIRS="$prefix/lib/fcitx5:$fcitx_prefix/lib/fcitx5"
-export LD_LIBRARY_PATH="$prefix/lib/fcitx5${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$prefix/lib/fcitx5"
 export GLINT_IME_CONFIG="$tmp/config/glint-ime/config.toml"
 export GLINT_THEME_BASE=light
 export GLINT_ADDON_DIAG=1
@@ -119,17 +123,22 @@ dbus_conf="$(dirname -- "$(dirname -- "$(readlink -f -- "$(command -v dbus-daemo
 if [[ ! -f $dbus_conf ]]; then
   dbus_conf="$(dirname -- "$(dirname -- "$(readlink -f -- "$(command -v dbus-run-session)")")")/share/dbus-1/session.conf"
 fi
-status=0
-dbus-run-session --config-file="$dbus_conf" -- timeout --signal=TERM 20s \
-  fcitx5 -D --keep --disable all \
-    --enable keyboard,glint-ime,testfrontend,testui,glint-ime-testdriver \
-    --ui testui --verbose default=4 >"$tmp/fcitx.log" 2>&1 || status=$?
-
-if [[ $status -ne 0 && $status -ne 124 ]]; then
-  cat "$tmp/fcitx.log" >&2
-  echo "isolated Fcitx5 exited unexpectedly (status $status)" >&2
-  exit 1
-fi
+run_fcitx() {
+  local log=$1 status=0
+  shift
+  dbus-run-session --config-file="$dbus_conf" -- timeout --signal=TERM 20s \
+    env "$@" fcitx5 -D --keep --disable all \
+      --enable keyboard,glint-ime,testfrontend,testui,glint-ime-testdriver \
+      --ui testui --verbose default=4 >"$log" 2>&1 || status=$?
+  if (( status != 0 )); then
+    cat "$log" >&2
+    local saved
+    saved=$(mktemp "$repo_root/target/fcitx5-failure.XXXXXX")
+    cp "$log" "$saved"
+    echo "isolated Fcitx5 exited unexpectedly (status $status). Log: $saved" >&2
+    exit 1
+  fi
+}
 
 missing=0
 check_log() {
@@ -147,6 +156,7 @@ reject_log() {
   fi
 }
 main_log="$tmp/fcitx.log"
+run_fcitx "$main_log"
 for marker in \
   'Loaded addon glint-ime' \
   'Found 1 input method(s) in addon glint-ime' \
@@ -195,17 +205,7 @@ fi
 
 # Reduced-motion run: glow params present but animation must stay off.
 reduced_log="$tmp/fcitx-reduced.log"
-status=0
-dbus-run-session --config-file="$dbus_conf" -- timeout --signal=TERM 20s \
-  env GLINT_REDUCE_MOTION=1 \
-  fcitx5 -D --keep --disable all \
-    --enable keyboard,glint-ime,testfrontend,testui,glint-ime-testdriver \
-    --ui testui --verbose default=4 >"$reduced_log" 2>&1 || status=$?
-if [[ $status -ne 0 && $status -ne 124 ]]; then
-  cat "$reduced_log" >&2
-  echo "reduced-motion Fcitx5 run exited unexpectedly (status $status)" >&2
-  exit 1
-fi
+run_fcitx "$reduced_log" GLINT_REDUCE_MOTION=1
 check_log "$reduced_log" 'GLINT_TEST_DRIVER=PASS'
 check_log "$reduced_log" 'GLINT_ADDON_DIAG=theme:'
 check_log "$reduced_log" ':glow=on:duration=150:motion_reduced=1:can_animate=0:'
@@ -219,17 +219,7 @@ fi
 
 # Glow-disabled run: animation must stay off while input still works.
 disabled_log="$tmp/fcitx-glow-off.log"
-status=0
-dbus-run-session --config-file="$dbus_conf" -- timeout --signal=TERM 20s \
-  env GLINT_GLOW_ENABLED=0 \
-  fcitx5 -D --keep --disable all \
-    --enable keyboard,glint-ime,testfrontend,testui,glint-ime-testdriver \
-    --ui testui --verbose default=4 >"$disabled_log" 2>&1 || status=$?
-if [[ $status -ne 0 && $status -ne 124 ]]; then
-  cat "$disabled_log" >&2
-  echo "glow-disabled Fcitx5 run exited unexpectedly (status $status)" >&2
-  exit 1
-fi
+run_fcitx "$disabled_log" GLINT_GLOW_ENABLED=0
 check_log "$disabled_log" 'GLINT_TEST_DRIVER=PASS'
 check_log "$disabled_log" ':glow=off:duration=150:motion_reduced=0:can_animate=0:'
 check_log "$disabled_log" 'GLINT_ADDON_DIAG=timer:idle-stop'
