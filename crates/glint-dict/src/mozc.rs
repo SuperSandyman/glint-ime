@@ -17,7 +17,7 @@ use crate::error::{DictError, Result};
 use crate::store::ImportOptions;
 use crate::validate::{validate_metadata, validate_pack_id, validate_version};
 
-pub const DEFAULT_MOZC_GENERATOR: &str = "glint-dict mozc-importer 0.1.0";
+pub const DEFAULT_MOZC_GENERATOR: &str = concat!("glint-dict mozc-importer ", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone)]
 pub struct MozcImportOptions {

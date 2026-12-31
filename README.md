@@ -2,14 +2,14 @@
 
 Linux の Fcitx5 で使える日本語入力メソッドです。ローマ字を入力すると、未確定のかなが入力欄に表示され、変換候補が縦に並びます。変換は手元の CPU で実行します。
 
-**v0.1.0 はソースコードでの初回リリースです。** モデルなしでも、かな入力、小規模な内蔵辞書、ユーザー辞書を試せます。文章のかな漢字変換には別途 [Mitsume のエンジンとモデル](docs/INSTALL.md#mitsume) を用意してください。
+**v0.1.1 はソースコードでの配布です。** モデルなしでも、かな入力、小規模な内蔵辞書、ユーザー辞書を試せます。文章のかな漢字変換には別途 [Mitsume のエンジンとモデル](docs/INSTALL.md#mitsume) を用意してください。
 
 ## 試す
 
 確認環境は x86_64 Linux、Fcitx5 5.1.23、Qt 6 です。Nix が使える環境では、次のコマンドで動作を確認できます。
 
 ```sh
-git clone --branch v0.1.0 https://github.com/SuperSandyman/glint-ime.git
+git clone --branch v0.1.1 https://github.com/SuperSandyman/glint-ime.git
 cd glint-ime
 ./scripts/nix.sh develop .#fcitx5 -c ./scripts/check
 ./target/debug/glint romaji konnkaiha

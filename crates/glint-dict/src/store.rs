@@ -19,7 +19,7 @@ use crate::validate::{
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-pub const DEFAULT_GENERATOR: &str = "glint-dict 0.1.0";
+pub const DEFAULT_GENERATOR: &str = concat!("glint-dict ", env!("CARGO_PKG_VERSION"));
 
 /// Options describing a pack to build/install.
 #[derive(Debug, Clone)]

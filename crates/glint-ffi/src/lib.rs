@@ -31,7 +31,7 @@ pub const GLINT_MODE_DIRECT: i32 = 1;
 pub const GLINT_CLASS_OFF: u32 = 0;
 
 const ABI_VERSION: i32 = 1;
-const VERSION_CSTR: &[u8] = b"0.1.0\0";
+const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 pub struct GlintSession {
     session: Session,
@@ -1625,7 +1625,7 @@ mod tests {
     fn version_and_error_strings() {
         assert_eq!(glint_abi_version(), 1);
         let v = unsafe { CStr::from_ptr(glint_version()) };
-        assert_eq!(v.to_str().unwrap(), "0.1.0");
+        assert_eq!(v.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
         assert!(!unsafe { CStr::from_ptr(glint_error_string(GLINT_ERR_CONFIG)) }
             .to_str()
             .unwrap()

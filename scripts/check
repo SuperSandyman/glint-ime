@@ -47,7 +47,7 @@ glint="$repo_root/target/debug/glint"
 test -x "$glint"
 
 echo "== CLI smoke: version / romaji / pending consonant =="
-"$glint" version | grep -q '^glint 0\.1\.0$'
+"$glint" version | grep -q '^glint 0\.1\.1$'
 "$glint" romaji henkamx | grep -q 'raw=henkamx reading=へんか preedit=へんかmx'
 "$glint" romaji kak | grep -q 'pending_suffix=k'
 "$glint" romaji 'https://example.invalid/abc' | grep -q 'literal=true'
