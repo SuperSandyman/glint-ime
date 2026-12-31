@@ -67,14 +67,9 @@ pub fn parse_romaji(value: &str) -> Parse {
                 index += 2;
                 continue;
             }
-            if rest.len() >= 2 && chars[index + 1] == 'n' {
-                if rest.len() > 2 && vowel_or_y(chars[index + 2]) {
-                    out.push('ん');
-                    index += 1;
-                } else {
-                    out.push('ん');
-                    index += 2;
-                }
+            if rest_str.starts_with("nn") {
+                out.push('ん');
+                index += 2;
                 continue;
             }
             if rest.len() == 1 {
@@ -247,7 +242,8 @@ mod tests {
     #[test]
     fn n_handling() {
         assert_eq!(parse_romaji("kanji").reading, "かんじ");
-        assert_eq!(parse_romaji("kanna").reading, "かんな");
+        assert_eq!(parse_romaji("kannna").reading, "かんな");
+        assert_eq!(parse_romaji("suironnennjinn").reading, "すいろんえんじん");
         assert_eq!(parse_romaji("hon").reading, "ほん");
         assert!(parse_romaji("hon").pending);
     }

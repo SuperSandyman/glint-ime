@@ -82,11 +82,15 @@ fn vowel_or_y(byte: u8) -> bool {
 
 /// Parse lower-case romaji and Japanese punctuation, including explicit n' boundaries.
 pub fn parse_romaji(value: &str) -> Parse {
-    parse_with_boundaries(value, |_, _| {})
+    parse_with_boundaries(value, false, |_, _| {})
 }
 
 // Report raw and reading byte offsets before each romaji token.
-fn parse_with_boundaries(value: &str, mut boundary: impl FnMut(usize, usize)) -> Parse {
+fn parse_with_boundaries(
+    value: &str,
+    share_n: bool,
+    mut boundary: impl FnMut(usize, usize),
+) -> Parse {
     let bytes = value.as_bytes();
     if bytes.is_empty() {
         return Parse {
@@ -127,7 +131,8 @@ fn parse_with_boundaries(value: &str, mut boundary: impl FnMut(usize, usize)) ->
                 continue;
             }
             if rest.len() >= 2 && rest[1] == b'n' {
-                if rest.len() > 2 && vowel_or_y(rest[2]) {
+                // nn completes ん. Only the alternate reading reuses the second n.
+                if share_n && rest.len() > 2 && vowel_or_y(rest[2]) {
                     out.push('ん');
                     index += 1;
                 } else {
@@ -195,6 +200,15 @@ fn parse_with_boundaries(value: &str, mut boundary: impl FnMut(usize, usize)) ->
         pending,
         consumed: index,
     }
+}
+
+/// Keep spellings such as konnichiha available without changing the preedit.
+pub(crate) fn alternate_n_reading(raw: &str, reading: &str) -> Option<String> {
+    if !raw.as_bytes().windows(3).any(|w| w.starts_with(b"nn") && vowel_or_y(w[2])) {
+        return None;
+    }
+    let alt = parse_with_boundaries(raw, true, |_, _| {});
+    (alt.valid && alt.reading != reading).then_some(alt.reading)
 }
 
 /// Katakana -> hiragana normalization.
@@ -311,7 +325,7 @@ impl Composer {
         // needs an explicit っ once its following syllable disappears.
         let mut last = (0, 0);
         let mut doubled = 0;
-        parse_with_boundaries(&self.raw, |raw, kana| {
+        parse_with_boundaries(&self.raw, false, |raw, kana| {
             if raw == last.0 + 1 && &self.reading[last.1..kana] == "っ" {
                 doubled += 1;
             } else {
@@ -431,7 +445,7 @@ mod tests {
     #[test]
     fn punctuation_keeps_the_whole_reading_convertible() {
         for (raw, expected) in [
-            ("minasankonnichiha-!", "みなさんこんにちはー！"),
+            ("minasankonnnichiha-!", "みなさんこんにちはー！"),
             ("minasannkonnnitiha-!", "みなさんこんにちはー！"),
             ("ko-hi-", "こーひー"),
             ("kyouha,iitenki.", "きょうは、いいてんき。"),
@@ -517,7 +531,24 @@ mod tests {
     #[test]
     fn n_handling() {
         assert_eq!(parse_romaji("kanji").reading, "かんじ");
-        assert_eq!(parse_romaji("kanna").reading, "かんな");
+        for (raw, expected) in [
+            ("suironnennjinn", "すいろんえんじん"),
+            ("suiron'enjin", "すいろんえんじん"),
+            ("nnanninnunnenno", "んあんいんうんえんお"),
+            ("shinnyou", "しんよう"),
+            ("kannna", "かんな"),
+            ("kan'na", "かんな"),
+            ("konnnichiha", "こんにちは"),
+        ] {
+            assert_eq!(parse_romaji(raw).reading, expected, "{raw}");
+        }
+        let mut c = Composer::new();
+        c.push_str("suironne");
+        assert!(c.pop_char());
+        assert_eq!(c.raw(), "suironn");
+        assert_eq!(c.preedit(), "すいろん");
+        c.push_char('e');
+        assert_eq!(c.preedit(), "すいろんえ");
         assert_eq!(parse_romaji("hon").reading, "ほん");
         assert!(parse_romaji("hon").pending);
     }

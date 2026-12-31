@@ -391,6 +391,13 @@ private:
 
     // 3. Mid-input editing, cursor movement, insertion, delete.
     void stageMidEdit() {
+        accepted_ = type(context_, "suironnennjinn") && accepted_;
+        if (preedit() != "すいろんえんじん") {
+            fail("incorrect nn boundary: " + preedit());
+            return;
+        }
+        accepted_ = sendNamed(context_, "Escape") && accepted_;
+        accepted_ = sendNamed(context_, "Escape") && accepted_;
         accepted_ = type(context_, "konnkaiha") && accepted_;
         for (const auto *expected : {"こんかい", "こんか", "こん", "こ", ""}) {
             accepted_ = sendSym(context_, FcitxKey_BackSpace) && accepted_;
@@ -454,7 +461,7 @@ private:
             return;
         }
         std::cout << "GLINT_TEST_MID_EDIT=PASS\n" << std::flush;
-        accepted_ = type(context_, "minasankonnichiha-") && accepted_;
+        accepted_ = type(context_, "minasankonnnichiha-") && accepted_;
         accepted_ = sendSym(context_, FcitxKey_exclam, fcitx::KeyState::Shift) && accepted_;
         if (preedit() != "みなさんこんにちはー！") {
             fail("punctuation broke composition: " + preedit());

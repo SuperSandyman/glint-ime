@@ -960,6 +960,17 @@ fn append_fallback(out: &mut Vec<Candidate>, raw: &str, original_reading: &str) 
             },
         );
     }
+    if let Some(reading) = crate::romaji::alternate_n_reading(raw, original_reading) {
+        if !out.iter().any(|candidate| candidate.surface == reading) {
+            out.insert(out.len().min(2), Candidate {
+                surface: reading.clone(),
+                reading,
+                score: 0.0,
+                source: "alternate-kana".to_string(),
+                typo_confidence: None,
+            });
+        }
+    }
     if !raw.is_empty() && raw != original_reading {
         push_unique(
             out,
@@ -1284,6 +1295,14 @@ mod tests {
         assert!(events & EVENT_CANDIDATES != 0);
         assert!(high.candidates()[0].source.starts_with("mitsume-corrected"));
         assert!(high.take_commit().is_none(), "high confidence must not auto-commit");
+    }
+
+    #[test]
+    fn alternate_n_reading_remains_selectable() {
+        let mut candidates = Vec::new();
+        append_fallback(&mut candidates, "konnichiha", "こんいちは");
+        assert_eq!(candidates[0].surface, "こんいちは");
+        assert_eq!(candidates[1].surface, "こんにちは");
     }
 
     #[test]

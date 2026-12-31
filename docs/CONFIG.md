@@ -131,6 +131,18 @@ Core が辞書候補＋かな＋原文（literal）フォールバックを提�
 - 未確定の子音（例 `kak` → preedit `かk`、`pending_suffix=k`）や表記揺れ
   (`shi`/`si`, `tsu`/`tu`, `fu`/`hu`) は Composer が原文と共に保持します。
 
+### 「ん」の入力
+
+`nn` または `n'` で「ん」が確定します。母音やヤ行が続いても読みは変わりません。
+
+| 打鍵 | 読み |
+|---|---|
+| `suironnennjinn` | すいろんえんじん |
+| `shinnyou` | しんよう |
+| `konnnichiha` または `kon'nichiha` | こんにちは |
+
+`konnichiha` は「こんいちは」と表示され、従来の「こんにちは」も変換候補に入ります。
+
 ## 5. 取消・未確定保持
 
 - `Escape`（Converting または Composing）: 変換を破棄し、**元の打鍵原文**
