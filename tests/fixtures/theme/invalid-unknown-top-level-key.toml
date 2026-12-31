@@ -1,0 +1,18 @@
+# Invalid fixture: unknown top-level key must be rejected (deny_unknown_fields).
+schema_version = 1
+id = "glint-fixture-unknown-key"
+name = "Fixture Unknown Key"
+base = "breeze-light"
+mystery_flag = true
+
+[colors]
+background = "#eff0f1"
+foreground = "#232629"
+accent = "#3daee9"
+selection_background = "#3daee9"
+selection_foreground = "#0b1a24"
+
+[glow]
+duration_ms = 150
+intensity = 0.20
+enabled = true

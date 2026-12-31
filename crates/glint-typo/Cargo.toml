@@ -1,0 +1,16 @@
+[package]
+name = "glint-typo"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Glint IME MEM-78 B typo-correction port (candidate generation, 52 features, pure-Rust LightGBM inference, safety gate)"
+
+[lib]
+name = "glint_typo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glint-typo-check"
+path = "src/bin/glint-typo-check.rs"

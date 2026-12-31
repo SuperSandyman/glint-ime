@@ -1,0 +1,11 @@
+[package]
+name = "glint-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "glint_core"
+path = "src/lib.rs"

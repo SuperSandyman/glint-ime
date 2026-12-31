@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Glint IME Settings
+Name[ja]=Glint IME 設定
+Comment[ja]=日本語入力、候補の表示とユーザー辞書を設定
+Exec=glint-settings
+Icon=input-keyboard
+Categories=Settings;DesktopSettings;
+Keywords=Glint;IME;Fcitx;Japanese;
+Terminal=false

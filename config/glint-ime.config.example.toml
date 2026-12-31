@@ -1,0 +1,54 @@
+# Glint IME v0.1 example configuration.
+# Install path: $XDG_CONFIG_HOME/glint-ime/config.toml
+# (default: ~/.config/glint-ime/config.toml). Unknown keys are ignored;
+# out-of-range numeric values are clamped with a warning.
+
+[keys]
+# US layout is the supported layout; no JIS-specific key is required.
+layout = "us"
+# Toggle between composing and direct/off-like mode without losing an
+# uncommitted preedit. Values are Modifier+Key (Shift/Ctrl/Alt/Super + key name
+# or a single character). Matching uses the key event's modifier state.
+switch_keys = ["Shift+Space", "Ctrl+Space"]
+
+[conversion]
+# Unselected live candidates (0 disables preview) and debounce.
+preview_count = 3
+preview_delay_ms = 50
+# Caller-supplied monotonic deadline in milliseconds for a conversion result.
+# Stale/expired results are discarded; deadline expiry yields kana/raw fallback.
+deadline_ms = 250
+# Maximum candidates shown (1..16).
+max_candidates = 8
+# Maximum left context characters passed to the converter.
+context_chars = 40
+
+[model]
+# Default model: Mitsume v1 nano (CPU local, Apache-2.0).
+id = "mitsume-v1-nano"
+# Explicit asset paths. Empty means: use GLINT_MITSUME_LIB /
+# GLINT_MITSUME_MODEL if set, otherwise $XDG_DATA_HOME/glint-ime/{lib,models}.
+lib_path = ""
+model_dir = ""
+threads = 2
+# 3 = F16, 0..6 other GGML quant modes.
+lm_quant = 3
+
+[typo]
+# Thresholds for the trailing-x heuristic.
+auto = 0.905
+show = 0.40
+
+[history]
+# Local-only explicit-commit history. Disabled skips both writes and reads.
+enabled = true
+max_entries = 1000
+
+[theme]
+# "auto" detects light/dark from the environment or falls back to
+# breeze-light; explicit ids are validated and exported deterministically.
+id = "auto"
+glow_enabled = true
+glow_duration_ms = 150
+glow_intensity = 0.15
+reduce_motion = false

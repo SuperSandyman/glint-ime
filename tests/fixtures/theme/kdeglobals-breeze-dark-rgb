@@ -1,0 +1,12 @@
+# Synthetic kdeglobals fixture: BreezeDark ColorScheme, AccentColor as R,G,B.
+[General]
+ColorScheme=BreezeDark
+AccentColor=255,138,76
+
+[Colors:Window]
+BackgroundNormal=35,38,41
+ForegroundNormal=252,252,252
+
+[Colors:Selection]
+BackgroundNormal=255,138,76
+ForegroundNormal=8,19,26

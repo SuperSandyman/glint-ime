@@ -1,0 +1,21 @@
+[package]
+name = "glint-dict"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "glint_dict"
+path = "src/lib.rs"
+
+[[bin]]
+name = "glint-dict"
+path = "src/bin/glint-dict.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization = "0.1"

@@ -1,0 +1,15 @@
+# Invalid fixture: custom (non-Breeze) base without all required core colors.
+schema_version = 1
+id = "glint-fixture-missing-core"
+name = "Fixture Missing Core Colors"
+base = "custom-base"
+reduce_motion = false
+
+[colors]
+background = "#101010"
+accent = "#3daee9"
+
+[glow]
+duration_ms = 150
+intensity = 0.20
+enabled = true

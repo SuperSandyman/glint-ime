@@ -1,0 +1,25 @@
+# Valid synthetic user theme pack used by provider discovery tests.
+schema_version = 1
+id = "glint-pack-fixture"
+name = "Glint Pack Fixture"
+base = "breeze-dark"
+reduce_motion = false
+
+[colors]
+background = "#101418"
+foreground = "#f0f4f8"
+accent = "#77ddff"
+selection_background = "#77ddff"
+selection_foreground = "#08131a"
+highlight = "#77ddff"
+border = "#33414d"
+muted = "#93a4b3"
+
+[glow]
+duration_ms = 160
+intensity = 0.18
+enabled = true
+
+[font]
+family = "Noto Sans CJK JP"
+size = 12.0

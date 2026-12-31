@@ -1,0 +1,8 @@
+# Invalid fixture: malformed TOML (unterminated string and broken table header).
+schema_version = 1
+id = "glint-fixture-bad-syntax"
+name = "Broken Fixture
+base = "breeze-light"
+
+[colors
+background = "#eff0f1"

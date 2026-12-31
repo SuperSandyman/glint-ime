@@ -1,0 +1,9 @@
+# Synthetic kdeglobals fixture: invalid AccentColor is ignored with a warning;
+# the BreezeDark ColorScheme and window background still resolve the variant.
+[General]
+ColorScheme=BreezeDark
+AccentColor=not-a-color
+
+[Colors:Window]
+BackgroundNormal=35,38,41
+ForegroundNormal=252,252,252

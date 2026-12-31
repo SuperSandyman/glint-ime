@@ -1,0 +1,28 @@
+tree
+version=v4
+num_class=1
+num_tree_per_iteration=1
+label_index=0
+max_feature_idx=51
+objective=binary sigmoid:1
+feature_names=input_len input_len_log candidate_romaji_len candidate_len_delta original_exact_coverage original_reading_valid original_reading_len original_segment_count original_unknown_chars original_unknown_ratio candidate_segment_count candidate_unknown_chars candidate_extra_tokens candidate_content_change candidate_edit_cost candidate_rank_penalty candidate_dictionary_log_rank candidate_rank_position candidate_count_topk candidate_count_total_log b_rank_score b_score_advantage b_score_gap_to_best b_score_gap_to_next edit_kind_deletion edit_kind_insertion edit_kind_substitution edit_kind_transposition edit_kind_other edit_pos_abs edit_pos_frac edit_span_len edit_len_delta is_duplicate_extra key_distance is_adjacent_key changed_token_len candidate_word_len bg_score_orig bg_score_cand bg_score_diff bg_unknown_ratio_orig bg_unknown_ratio_cand bg_unknown_ratio_diff tg_score_orig tg_score_cand tg_score_diff tg_unknown_ratio_orig tg_unknown_ratio_cand tg_unknown_ratio_diff candidate_reading_len reading_len_diff
+feature_infos=none
+tree_sizes=0
+
+Tree=0
+num_leaves=2
+num_cat=0
+split_feature=0
+split_gain=1
+threshold=0.5
+decision_type=2
+left_child=-1
+right_child=-2
+leaf_value=0 0.40546510810816422
+leaf_weight=1 1
+leaf_count=1 1
+internal_value=0
+internal_weight=1
+internal_count=2
+is_linear=0
+shrinkage=1

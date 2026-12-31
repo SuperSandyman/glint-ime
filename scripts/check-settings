@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Exercise the settings backend and live session on disposable XDG paths."""
+import ctypes as c
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+root = Path(__file__).resolve().parents[1] / "target/debug"
+command = [root / "glint", "settings-data"]
+
+
+def read():
+    return json.loads(subprocess.check_output([*command, "read"]))
+
+
+def save(data, success=True):
+    result = subprocess.run([*command, "save"], input=json.dumps(data), text=True, capture_output=True)
+    assert (result.returncode == 0) == success, result.stderr
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    config = Path(tmp) / "config.toml"
+    os.environ.update(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp, GLINT_IME_CONFIG=str(config))
+    config.write_text('# keep me\n[model]\nlib_path = "/missing.so"\n[history]\nenabled = false\n')
+    lib = c.CDLL(str(root / "libglint_ffi.so"))
+    lib.glint_session_new.restype = lib.glint_session_candidate_surface.restype = c.c_void_p
+    path = os.fsencode(config)
+    session = c.c_void_p(lib.glint_session_new(path))
+    assert session.value
+    data = read()
+    word = dict(reading="きょう", surface="登録テスト", pos="名詞", cost=0,
+                source="user", license="private", pack_id="user", pack_version="user")
+    data.update({"words": [word], "theme.id": "glint-sakura", "export": "glint-sakura",
+                 "theme.glow_enabled": False, "conversion.preview_count": 2,
+                 "conversion.preview_delay_ms": 90, "keys.switch_keys": ["Alt+Space"]})
+    save(data)
+    save(data, success=False)  # stale revision
+    assert '# keep me' in config.read_text() and '"/missing.so"' in config.read_text()
+    assert (Path(tmp) / "fcitx5/themes/glint-sakura/theme.conf").exists()
+    assert lib.glint_session_reload_config(session, path) == 0
+    assert lib.glint_session_preview_count(session) == 2
+    assert lib.glint_session_preview_delay_ms(session) == 90
+    assert lib.glint_theme_glow_enabled(None) == 0
+    for key in "kyou":
+        assert lib.glint_session_key(session, key.encode(), 0, c.c_uint64(10)) == 1
+    assert lib.glint_session_preview(session, c.c_uint64(100)) == 0
+    for t in range(100, 1100, 5):
+        lib.glint_session_poll(session, c.c_uint64(t))
+        if lib.glint_session_candidate_count(session):
+            break
+        time.sleep(.005)
+    ptr = c.c_void_p(lib.glint_session_candidate_surface(session, c.c_size_t(0)))
+    assert ptr.value and c.string_at(ptr).decode() == "登録テスト"
+    lib.glint_string_free(ptr)
+    lib.glint_session_free(session)
+    data = read()
+    data["words"] *= 2
+    save(data, success=False)
+    assert len(read()["words"]) == 1
+    data = read()
+    data["words"] = []
+    save(data)
+    assert read()["words"] == []
+    print("SETTINGS=PASS")

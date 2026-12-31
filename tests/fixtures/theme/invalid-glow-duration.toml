@@ -1,0 +1,18 @@
+# Invalid fixture: glow duration outside the 120..=180 ms envelope.
+schema_version = 1
+id = "glint-fixture-glow-range"
+name = "Fixture Glow Out Of Range"
+base = "breeze-light"
+reduce_motion = false
+
+[colors]
+background = "#eff0f1"
+foreground = "#232629"
+accent = "#3daee9"
+selection_background = "#3daee9"
+selection_foreground = "#0b1a24"
+
+[glow]
+duration_ms = 900
+intensity = 0.20
+enabled = true

@@ -1,0 +1,29 @@
+{
+  "entries": {
+    "kake": {
+      "hira": "かけ",
+      "rank": 5,
+      "surface": "賭け"
+    },
+    "kakera": {
+      "hira": "かけら",
+      "rank": 3,
+      "surface": "かけら"
+    },
+    "kaki": {
+      "hira": "かき",
+      "rank": 1,
+      "surface": "柿"
+    },
+    "kakki": {
+      "hira": "かっき",
+      "rank": 2,
+      "surface": "かっき"
+    },
+    "kaku": {
+      "hira": "かく",
+      "rank": 4,
+      "surface": "書く"
+    }
+  }
+}

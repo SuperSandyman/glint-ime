@@ -1,0 +1,24 @@
+schema_version = 1
+id = "glint-sakura"
+name = "Glint Sakura"
+base = "breeze-light"
+reduce_motion = false
+
+[colors]
+background = "#fff5f7"
+foreground = "#2b1d22"
+accent = "#d65a7a"
+selection_background = "#d65a7a"
+selection_foreground = "#1a0e12"
+highlight = "#e88fa5"
+border = "#e3c1ca"
+muted = "#8a6f77"
+
+[glow]
+duration_ms = 140
+intensity = 0.15
+enabled = true
+
+[font]
+family = "Noto Sans CJK JP"
+size = 12.0

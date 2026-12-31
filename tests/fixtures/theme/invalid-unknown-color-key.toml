@@ -1,0 +1,19 @@
+# Invalid fixture: unknown palette key and malformed color value.
+schema_version = 1
+id = "glint-fixture-bad-color"
+name = "Fixture Bad Color"
+base = "breeze-light"
+reduce_motion = false
+
+[colors]
+background = "#eff0f1"
+foreground = "#232629"
+accent = "not-a-hex-color"
+selection_background = "#3daee9"
+selection_foreground = "#0b1a24"
+mystery_palette = "#123456"
+
+[glow]
+duration_ms = 150
+intensity = 0.20
+enabled = true

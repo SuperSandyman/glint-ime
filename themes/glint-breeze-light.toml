@@ -1,0 +1,24 @@
+schema_version = 1
+id = "glint-breeze-light"
+name = "Glint Breeze Light"
+base = "breeze-light"
+reduce_motion = false
+
+[colors]
+background = "#eff0f1"
+foreground = "#232629"
+accent = "#3daee9"
+selection_background = "#3daee9"
+selection_foreground = "#0b1a24"
+highlight = "#3daee9"
+border = "#bdc3c7"
+muted = "#7a7e83"
+
+[glow]
+duration_ms = 150
+intensity = 0.20
+enabled = true
+
+[font]
+family = "Noto Sans CJK JP"
+size = 12.0

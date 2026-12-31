@@ -1,0 +1,7 @@
+reading	surface	pos	cost	freq	source	license	pack_id	pack_version
+かき	柿	名詞	30	100	synthetic:common	CC0-1.0 (synthetic test fixture)	sample	1
+カキ	牡蠣	名詞	10	50	synthetic:common	CC0-1.0 (synthetic test fixture)	sample	1
+かき	柿	名詞	20	200	synthetic:common	CC0-1.0 (synthetic test fixture)	sample	1
+ｶｷ	牡蠣	名詞	5	10	synthetic:common	CC0-1.0 (synthetic test fixture)	sample	1
+かき	柿	名詞	1	1	other:source	CC0-1.0 (synthetic test fixture)	sample	1
+かき	書き	動詞	15	20	synthetic:common	CC0-1.0 (synthetic test fixture)	sample	1

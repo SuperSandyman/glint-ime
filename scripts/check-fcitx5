@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# Isolated Fcitx5 addon build + TestFrontend smoke test for Glint IME.
+# Uses a disposable HOME/XDG/DBus profile and temporary prefix only. Never
+# touches the real user's Fcitx5 config, default IME, or running processes.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+repo_root=$PWD
+
+if ! command -v cmake >/dev/null || ! command -v fcitx5 >/dev/null || \
+  ! command -v dbus-run-session >/dev/null || ! command -v cargo >/dev/null; then
+  echo "Run inside: ./scripts/nix.sh develop .#fcitx5 -c ./scripts/check-fcitx5" >&2
+  exit 2
+fi
+
+if ! command -v c++ >/dev/null || ! command -v cc >/dev/null; then
+  echo "No C++ compiler found. Enter a shell with gcc/g++ (e.g. nix shell nixpkgs#gcc)." >&2
+  exit 2
+fi
+
+source scripts/asset-env.sh
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/glint-fcitx5-check.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+prefix="$tmp/prefix"
+fcitx_prefix=$(dirname -- "$(dirname -- "$(readlink -f -- "$(command -v fcitx5)")")")
+
+cargo build -p glint-ffi >/dev/null
+ffi_lib="$repo_root/target/debug/libglint_ffi.so"
+test -f "$ffi_lib"
+
+cmake -S fcitx5/glint-ime -B "$tmp/build" \
+  -DCMAKE_INSTALL_PREFIX="$prefix" \
+  -DGLINT_FFI_LIB="$ffi_lib" \
+  -DGLINT_BUILD_TEST_DRIVER=ON
+cmake --build "$tmp/build" --parallel 2
+cmake --install "$tmp/build"
+
+mkdir -p \
+  "$tmp/home" \
+  "$tmp/config/fcitx5" \
+  "$tmp/config/glint-ime" \
+  "$tmp/data/fcitx5/addon" \
+  "$tmp/data/fcitx5/inputmethod" \
+  "$tmp/cache" \
+  "$tmp/run"
+cp "$prefix/share/fcitx5/addon/glint-ime.conf" "$tmp/data/fcitx5/addon/glint-ime.conf"
+cp "$prefix/share/fcitx5/inputmethod/glint-ime.conf" "$tmp/data/fcitx5/inputmethod/glint-ime.conf"
+cp "$fcitx_prefix/share/fcitx5/testing/addon/testfrontend.conf" "$tmp/data/fcitx5/addon/testfrontend.conf"
+cp "$fcitx_prefix/share/fcitx5/testing/addon/testui.conf" "$tmp/data/fcitx5/addon/testui.conf"
+cp "$tmp/build/test-addons/glint-ime-testdriver.so" "$prefix/lib/fcitx5/glint-ime-testdriver.so"
+cat >"$tmp/data/fcitx5/addon/glint-ime-testdriver.conf" <<'CONF'
+[Addon]
+Name=Glint IME Test Driver
+Library=glint-ime-testdriver
+Type=SharedLibrary
+Category=Module
+OnDemand=False
+
+[Addon/Dependencies]
+0=core
+1=testfrontend
+CONF
+sed -i 's/^OnDemand=True$/OnDemand=False/' "$tmp/data/fcitx5/addon/glint-ime.conf"
+
+# Isolated Glint config: prefer the local Mitsume assets when resolved, and
+# give the async worker enough headroom for the first model load.
+{
+  echo '[conversion]'
+  echo 'deadline_ms = 4000'
+  echo 'max_candidates = 8'
+  echo '[keys]'
+  echo 'layout = "us"'
+  echo 'switch_keys = ["Shift+Space", "Ctrl+Space"]'
+  echo '[model]'
+  echo "lib_path = \"${GLINT_MITSUME_LIB:-}\""
+  echo "model_dir = \"${GLINT_MITSUME_MODEL:-}\""
+  echo 'threads = 2'
+  echo 'lm_quant = 3'
+  echo '[history]'
+  echo 'enabled = false'
+  echo '[theme]'
+  echo 'id = "auto"'
+} >"$tmp/config/glint-ime/config.toml"
+
+cat >"$tmp/config/fcitx5/profile" <<'PROFILE'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=glint-ime
+
+[Groups/0/Items/0]
+Name=glint-ime
+Layout=us
+
+[GroupOrder]
+0=Default
+PROFILE
+
+export HOME="$tmp/home"
+export XDG_CONFIG_HOME="$tmp/config"
+export XDG_DATA_HOME="$tmp/data"
+export XDG_CACHE_HOME="$tmp/cache"
+export XDG_RUNTIME_DIR="$tmp/run"
+export XDG_DATA_DIRS="$prefix/share:$fcitx_prefix/share"
+export FCITX_ADDON_DIRS="$prefix/lib/fcitx5:$fcitx_prefix/lib/fcitx5"
+export LD_LIBRARY_PATH="$prefix/lib/fcitx5${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export GLINT_IME_CONFIG="$tmp/config/glint-ime/config.toml"
+export GLINT_THEME_BASE=light
+export GLINT_ADDON_DIAG=1
+export GLINT_THEME_EXPORT_DIR="$tmp/data/fcitx5/themes/glint-ime-export"
+export GLINT_GLOW_ENABLED=1
+export GLINT_GLOW_DURATION_MS=150
+export GLINT_GLOW_INTENSITY=0.15
+export GLINT_REDUCE_MOTION=0
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+chmod 700 "$tmp/run"
+
+dbus_conf="$(dirname -- "$(dirname -- "$(readlink -f -- "$(command -v dbus-daemon)")")")/share/dbus-1/session.conf"
+if [[ ! -f $dbus_conf ]]; then
+  dbus_conf="$(dirname -- "$(dirname -- "$(readlink -f -- "$(command -v dbus-run-session)")")")/share/dbus-1/session.conf"
+fi
+status=0
+dbus-run-session --config-file="$dbus_conf" -- timeout --signal=TERM 20s \
+  fcitx5 -D --keep --disable all \
+    --enable keyboard,glint-ime,testfrontend,testui,glint-ime-testdriver \
+    --ui testui --verbose default=4 >"$tmp/fcitx.log" 2>&1 || status=$?
+
+if [[ $status -ne 0 && $status -ne 124 ]]; then
+  cat "$tmp/fcitx.log" >&2
+  echo "isolated Fcitx5 exited unexpectedly (status $status)" >&2
+  exit 1
+fi
+
+missing=0
+check_log() {
+  local log=$1 pattern=$2
+  if ! grep -qF -- "$pattern" "$log"; then
+    echo "missing log marker: $pattern ($log)" >&2
+    missing=1
+  fi
+}
+reject_log() {
+  local log=$1 pattern=$2
+  if grep -qF -- "$pattern" "$log"; then
+    echo "unexpected log marker: $pattern ($log)" >&2
+    missing=1
+  fi
+}
+main_log="$tmp/fcitx.log"
+for marker in \
+  'Loaded addon glint-ime' \
+  'Found 1 input method(s) in addon glint-ime' \
+  'GLINT_TEST_DRIVER=PASS' \
+  'GLINT_TEST_COMMIT=' \
+  'GLINT_TEST_COMMIT_FOCUS=' \
+  'GLINT_TEST_CANCEL_RESTORED=henkan' \
+  'GLINT_TEST_MID_EDIT=PASS' \
+  'GLINT_TEST_LITERAL=PASS' \
+  'GLINT_TEST_LONG_INPUT=PASS' \
+  'GLINT_TEST_SWITCH_RELOAD=PASS' \
+  'GLINT_TEST_PROTECTED=PASS' \
+  'GLINT_TEST_FOCUS_KEEP=PASS' \
+  'GLINT_TEST_SWITCH_KEY=Shift+Space' \
+  'GLINT_TEST_CANDIDATE_COUNT=' \
+  'GLINT_ADDON_DIAG=theme:' \
+  ':resolved=breeze-light:' \
+  'GLINT_ADDON_DIAG=glow:start:150' \
+  'GLINT_ADDON_DIAG=glow:stop' \
+  'GLINT_ADDON_DIAG=timer:idle-stop' \
+  'GLINT_ADDON_DIAG=focus-out:preserve' \
+  'GLINT_ADDON_DIAG=focus-in:' \
+  'GLINT_ADDON_DIAG=config-reload:ok' \
+  'GLINT_ADDON_DIAG=protected:on' \
+  'GLINT_ADDON_DIAG=protected:off'; do
+  check_log "$main_log" "$marker"
+done
+if [[ -n ${GLINT_MITSUME_LIB:-} && -f ${GLINT_MITSUME_LIB:-} && -n ${GLINT_MITSUME_MODEL:-} && -d ${GLINT_MITSUME_MODEL:-} ]]; then
+  check_log "$main_log" 'GLINT_ADDON_DIAG=candidate-source:mitsume'
+  reject_log "$main_log" '|mitsume'
+fi
+exported_theme="$GLINT_THEME_EXPORT_DIR/theme.conf"
+if [[ ! -f $exported_theme ]]; then
+  echo "theme export missing: $exported_theme" >&2
+  missing=1
+elif ! grep -q 'Id=breeze-light' "$exported_theme"; then
+  echo "theme export missing Id=breeze-light: $exported_theme" >&2
+  missing=1
+fi
+
+if (( missing )); then
+  cat "$main_log" >&2
+  echo "isolated Fcitx5 smoke test failed" >&2
+  exit 1
+fi
+
+# Reduced-motion run: glow params present but animation must stay off.
+reduced_log="$tmp/fcitx-reduced.log"
+status=0
+dbus-run-session --config-file="$dbus_conf" -- timeout --signal=TERM 20s \
+  env GLINT_REDUCE_MOTION=1 \
+  fcitx5 -D --keep --disable all \
+    --enable keyboard,glint-ime,testfrontend,testui,glint-ime-testdriver \
+    --ui testui --verbose default=4 >"$reduced_log" 2>&1 || status=$?
+if [[ $status -ne 0 && $status -ne 124 ]]; then
+  cat "$reduced_log" >&2
+  echo "reduced-motion Fcitx5 run exited unexpectedly (status $status)" >&2
+  exit 1
+fi
+check_log "$reduced_log" 'GLINT_TEST_DRIVER=PASS'
+check_log "$reduced_log" 'GLINT_ADDON_DIAG=theme:'
+check_log "$reduced_log" ':glow=on:duration=150:motion_reduced=1:can_animate=0:'
+check_log "$reduced_log" 'GLINT_ADDON_DIAG=timer:idle-stop'
+reject_log "$reduced_log" 'GLINT_ADDON_DIAG=glow:start'
+if (( missing )); then
+  cat "$reduced_log" >&2
+  echo "isolated Fcitx5 reduced-motion check failed" >&2
+  exit 1
+fi
+
+# Glow-disabled run: animation must stay off while input still works.
+disabled_log="$tmp/fcitx-glow-off.log"
+status=0
+dbus-run-session --config-file="$dbus_conf" -- timeout --signal=TERM 20s \
+  env GLINT_GLOW_ENABLED=0 \
+  fcitx5 -D --keep --disable all \
+    --enable keyboard,glint-ime,testfrontend,testui,glint-ime-testdriver \
+    --ui testui --verbose default=4 >"$disabled_log" 2>&1 || status=$?
+if [[ $status -ne 0 && $status -ne 124 ]]; then
+  cat "$disabled_log" >&2
+  echo "glow-disabled Fcitx5 run exited unexpectedly (status $status)" >&2
+  exit 1
+fi
+check_log "$disabled_log" 'GLINT_TEST_DRIVER=PASS'
+check_log "$disabled_log" ':glow=off:duration=150:motion_reduced=0:can_animate=0:'
+check_log "$disabled_log" 'GLINT_ADDON_DIAG=timer:idle-stop'
+reject_log "$disabled_log" 'GLINT_ADDON_DIAG=glow:start'
+if (( missing )); then
+  cat "$disabled_log" >&2
+  echo "isolated Fcitx5 glow-disabled check failed" >&2
+  exit 1
+fi
+
+grep -E 'GLINT_(TEST|ADDON_DIAG)' "$main_log" | sed 's/^/[fcitx5] /'
+if [[ -n ${GLINT_MITSUME_LIB:-} && -f ${GLINT_MITSUME_LIB:-} && -n ${GLINT_MITSUME_MODEL:-} && -d ${GLINT_MITSUME_MODEL:-} ]]; then
+  echo "isolated Fcitx5 addon smoke test passed (Mitsume assets: $GLINT_MITSUME_LIB, $GLINT_MITSUME_MODEL)"
+else
+  echo "isolated Fcitx5 addon smoke test passed (Mitsume assets unavailable; dictionary/kana fallback path used)"
+fi

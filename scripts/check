@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Glint IME combined verification: Rust workspace tests, CLI smoke tests
+# (real Mitsume when assets are available and explicit fallback), FFI selftest,
+# theme export, and required deliverable/document checks.
+# Run inside: ./scripts/nix.sh develop -c ./scripts/check
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+repo_root=$PWD
+
+if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+  echo "Run inside: ./scripts/nix.sh develop -c ./scripts/check" >&2
+  exit 2
+fi
+if ! command -v cc >/dev/null; then
+  echo "No C compiler found for linking Rust tests." >&2
+  exit 2
+fi
+
+source scripts/asset-env.sh
+has_mitsume=0
+if [[ -n ${GLINT_MITSUME_LIB:-} && -f ${GLINT_MITSUME_LIB:-} && -n ${GLINT_MITSUME_MODEL:-} && -d ${GLINT_MITSUME_MODEL:-} ]]; then
+  has_mitsume=1
+fi
+echo "CHECK assets_resolved=$has_mitsume lib=${GLINT_MITSUME_LIB:-none} model=${GLINT_MITSUME_MODEL:-none}"
+
+echo "== cargo build --workspace =="
+cargo build --workspace
+echo "== cargo test --workspace =="
+cargo test --workspace
+
+echo "== glint-mitsume real asset test =="
+mitsume_out=$(cargo test -p glint-mitsume real_mitsume_nano_conversion_when_assets_present -- --nocapture 2>&1)
+echo "$mitsume_out"
+if (( has_mitsume )); then
+  if ! grep -q 'GLINT_MITSUME_REAL_TEST=PASS' <<<"$mitsume_out"; then
+    echo "real Mitsume conversion test did not run/pass despite assets being present" >&2
+    exit 1
+  fi
+else
+  if ! grep -q 'GLINT_MITSUME_REAL_TEST=SKIPPED' <<<"$mitsume_out"; then
+    echo "real Mitsume test neither passed nor reported SKIPPED" >&2
+    exit 1
+  fi
+fi
+
+glint="$repo_root/target/debug/glint"
+test -x "$glint"
+
+echo "== CLI smoke: version / romaji / pending consonant =="
+"$glint" version | grep -q '^glint 0\.1\.0$'
+"$glint" romaji henkamx | grep -q 'raw=henkamx reading=へんか preedit=へんかmx'
+"$glint" romaji kak | grep -q 'pending_suffix=k'
+"$glint" romaji 'https://example.invalid/abc' | grep -q 'literal=true'
+
+echo "== CLI smoke: explicit fallback path =="
+fallback_out=$("$glint" convert --raw kyou --lib /nonexistent/libmitsume_ggml.so --model /nonexistent/model --deadline-ms 2000)
+echo "$fallback_out"
+grep -q 'source=fallback-kana' <<<"$fallback_out"
+grep -q 'source=fallback-literal' <<<"$fallback_out"
+grep -q 'source=dictionary' <<<"$fallback_out"
+
+if (( has_mitsume )); then
+  echo "== CLI smoke: real Mitsume conversion =="
+  real_out=$("$glint" convert --raw kyou --context '今日は' --deadline-ms 3000)
+  echo "$real_out"
+  grep -q 'source=mitsume' <<<"$real_out"
+  grep -q 'candidate\[0\] surface=今日 reading=きょう source=mitsume' <<<"$real_out"
+  grep -q 'fallback_reason=$' <<<"$real_out"
+else
+  echo "CLI Mitsume smoke skipped: assets unavailable (fallback path still verified)"
+fi
+
+echo "== CLI smoke: C ABI selftest =="
+if (( has_mitsume )); then
+  ffi_out=$("$glint" ffi-selftest --raw kyou --deadline-ms 3000)
+  echo "$ffi_out"
+  grep -q 'FFI_SELFTEST=PASS' <<<"$ffi_out"
+  grep -q 'source=mitsume' <<<"$ffi_out"
+  grep -q 'FFI_SELFTEST_RESULT select_rc=0 commit_rc=0 committed=今日' <<<"$ffi_out"
+else
+  ffi_out=$("$glint" ffi-selftest --raw kyou --deadline-ms 3000)
+  echo "$ffi_out"
+  grep -q 'FFI_SELFTEST=PASS' <<<"$ffi_out"
+fi
+echo "== CLI smoke: C ABI fallback =="
+ffi_fallback_out=$(GLINT_MITSUME_LIB=/nonexistent/libmitsume_ggml.so GLINT_MITSUME_MODEL=/nonexistent/model "$glint" ffi-selftest --raw kyou --deadline-ms 2000)
+echo "$ffi_fallback_out"
+grep -q 'FFI_SELFTEST=PASS' <<<"$ffi_fallback_out"
+grep -q 'source=fallback-kana' <<<"$ffi_fallback_out"
+
+echo "== CLI smoke: theme resolve/export deterministic =="
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/glint-check.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+"$glint" theme resolve auto | grep -q '^theme=breeze-'
+"$glint" theme export breeze-dark "$tmp/theme-a" | grep -q 'exported='
+"$glint" theme export breeze-dark "$tmp/theme-b" | grep -q 'exported='
+cmp "$tmp/theme-a/theme.conf" "$tmp/theme-b/theme.conf"
+grep -q 'Id=breeze-dark' "$tmp/theme-a/theme.conf"
+
+echo "== required files/docs =="
+for f in \
+  crates/glint-core/src/lib.rs \
+  crates/glint-ffi/include/glint.h \
+  crates/glint-cli/src/main.rs \
+  crates/glint-mitsume/src/lib.rs \
+  fcitx5/glint-ime/CMakeLists.txt \
+  fcitx5/glint-ime/addon.conf \
+  fcitx5/glint-ime/inputmethod.conf \
+  fcitx5/glint-ime/glint.cpp \
+  fcitx5/glint-ime/testdriver.cpp \
+  scripts/check \
+  scripts/check-fcitx5 \
+  scripts/install.sh \
+  scripts/uninstall.sh \
+  docs/INSTALL.md \
+  docs/UNINSTALL.md \
+  docs/MOZC-ROLLBACK.md \
+  docs/CONFIG.md \
+  docs/LICENSE-POLICY.md \
+  config/glint-ime.config.example.toml; do
+  test -e "$f" || { echo "missing required file: $f" >&2; exit 1; }
+done
+
+./scripts/check-settings
+echo "CHECK=PASS"

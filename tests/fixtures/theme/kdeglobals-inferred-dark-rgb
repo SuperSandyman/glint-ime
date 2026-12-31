@@ -1,0 +1,9 @@
+# Synthetic kdeglobals fixture: unrecognized ColorScheme; variant inferred from
+# the dark window background luminance (and AccentColor provided as R,G,B).
+[General]
+ColorScheme=CustomScheme
+AccentColor=170,90,220
+
+[Colors:Window]
+BackgroundNormal=24,26,30
+ForegroundNormal=240,240,240
