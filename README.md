@@ -37,7 +37,7 @@ cd glint-ime
 - 文字列の途中での編集はローマ字単位です。文節ごとの変換には未対応です。
 - 候補のテーマを変更すると Fcitx5 Classic UI を使う他の入力メソッドにも反映されます。
 
-[設定一覧](docs/CONFIG.md) · [Mozc に戻す](docs/MOZC-ROLLBACK.md) · [アンインストール](docs/UNINSTALL.md) · [不具合を報告](https://github.com/SuperSandyman/glint-ime/issues)
+[設定一覧](docs/CONFIG.md) · [安定性と検証手順](docs/STABILITY.md) · [Mozc に戻す](docs/MOZC-ROLLBACK.md) · [アンインストール](docs/UNINSTALL.md) · [不具合を報告](https://github.com/SuperSandyman/glint-ime/issues)
 
 ## ライセンス
 
