@@ -115,7 +115,11 @@ impl Session {
     }
 
     pub fn commit_selected(&mut self) -> Option<String> {
-        self.engine.commit_selected()
+        let committed = self.engine.commit_selected();
+        if committed.is_some() {
+            self.runtime.cancel();
+        }
+        committed
     }
 
     pub fn commit_current(&mut self) -> Option<String> {
@@ -141,12 +145,22 @@ impl Session {
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
+        let generation = self.generation();
         self.engine.set_mode(mode);
+        if self.generation() != generation {
+            self.runtime.cancel();
+        }
     }
 
     pub fn set_protected(&mut self, protected: bool) {
-        if protected { self.runtime.cancel(); }
+        let generation = self.generation();
+        if protected {
+            self.runtime.cancel();
+        }
         self.engine.set_protected(protected);
+        if self.generation() != generation {
+            self.runtime.cancel();
+        }
     }
 
     pub fn is_protected(&self) -> bool {
@@ -162,7 +176,28 @@ impl Session {
     }
 
     pub fn set_context(&mut self, context: &str) {
+        let generation = self.generation();
         self.engine.set_context(context);
+        if self.generation() != generation {
+            self.runtime.cancel();
+        }
+    }
+
+    /// Reset on focus movement or input-method switching. Returns the string
+    /// committed by the reset (if any) and discards all in-flight results.
+    pub fn reset(&mut self) -> Option<String> {
+        self.runtime.cancel();
+        let committed = self.engine.reset();
+        if committed.is_some() {
+            self.pending_events |= crate::types::EVENT_COMMIT | crate::types::EVENT_CANDIDATES;
+        }
+        committed
+    }
+
+    /// Explicit blocking shutdown (CLI/tests). Dropping a `Session` is
+    /// non-blocking and never joins a running inference worker.
+    pub fn shutdown(&mut self) {
+        self.runtime.shutdown();
     }
 
     pub fn update_config(&mut self, config: Config) {

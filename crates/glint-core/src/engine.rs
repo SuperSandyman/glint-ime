@@ -120,7 +120,24 @@ impl Engine {
         if chars.len() > max {
             chars = chars[chars.len() - max..].to_vec();
         }
-        self.left_context = chars.into_iter().collect();
+        let next: String = chars.into_iter().collect();
+        if next == self.left_context {
+            return;
+        }
+        self.left_context = next;
+        if self.converting || !self.pending.is_empty() {
+            // A pending result belongs to the previous context (for example
+            // after a focus or surrounding-text switch). Invalidate it while
+            // preserving the uncommitted preedit.
+            self.invalidate_pending();
+            self.candidates.clear();
+            self.converting = false;
+            self.selected = 0;
+            self.restored_original = false;
+            if self.mode == Mode::Converting {
+                self.mode = Mode::Composing;
+            }
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -143,10 +160,25 @@ impl Engine {
         if self.protected && mode != Mode::Off {
             return;
         }
-        self.mode = match mode {
+        let target = match mode {
             Mode::Converting => Mode::Composing,
             other => other,
         };
+        if target == self.mode {
+            return;
+        }
+        if matches!(target, Mode::Off | Mode::Direct) {
+            // Direct/Off input must not retain hidden composition state or
+            // accept results from a conversion started in another mode.
+            self.invalidate_pending();
+            self.composer.clear();
+            self.candidates.clear();
+            self.converting = false;
+            self.restored_original = false;
+            self.selected = 0;
+            self.pending_commit = None;
+        }
+        self.mode = target;
     }
 
     pub fn set_protected(&mut self, protected: bool) {
@@ -944,6 +976,36 @@ impl Engine {
         self.reset_composition();
         self.pending_commit = Some(surface.clone());
         Some(surface)
+    }
+
+    /// Reset on focus movement or input-method switching. Uncommitted input
+    /// is committed for normal input and discarded under protected input.
+    /// Any in-flight conversion is invalidated before returning.
+    pub fn reset(&mut self) -> Option<String> {
+        if self.protected || matches!(self.mode, Mode::Off | Mode::Direct) {
+            self.invalidate_pending();
+            self.composer.clear();
+            self.candidates.clear();
+            self.converting = false;
+            self.restored_original = false;
+            self.selected = 0;
+            self.pending_commit = None;
+            return None;
+        }
+        if self.mode == Mode::Converting && !self.candidates.is_empty() {
+            return self.finish_selection(false);
+        }
+        if !self.composer.is_empty() {
+            return self.commit_current();
+        }
+        self.invalidate_pending();
+        self.candidates.clear();
+        self.converting = false;
+        self.restored_original = false;
+        self.selected = 0;
+        self.mode = Mode::Composing;
+        self.pending_commit = None;
+        None
     }
 
     pub fn cancel(&mut self, _now_ms: u64) -> bool {
