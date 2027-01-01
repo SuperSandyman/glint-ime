@@ -30,6 +30,7 @@ typedef struct GlintSession GlintSession;
 typedef struct GlintDictionary GlintDictionary;
 GlintDictionary *glint_dictionary_preload(void);
 void glint_dictionary_free(GlintDictionary *dictionary);
+void glint_dictionary_shutdown(void);
 
 /* Generic status codes (negative values are also used by key/cancel). */
 #define GLINT_OK 0

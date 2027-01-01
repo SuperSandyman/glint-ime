@@ -296,6 +296,11 @@ impl Engine {
             && (matches!(key, KeyInput::Space)
                 || (!self.candidates.is_empty() && matches!(key, KeyInput::Down | KeyInput::Tab | KeyInput::Up)))
         {
+            if self.candidates.is_empty() {
+                self.invalidate_pending();
+                let (job, events) = self.trigger_conversion(now_ms);
+                return EngineKeyResult { handled: true, job, events };
+            }
             self.mode = Mode::Converting;
             if matches!(key, KeyInput::Up) {
                 self.selected = self.candidates.len() - 1;
@@ -469,7 +474,7 @@ impl Engine {
 
     pub(crate) fn preview(&mut self, now_ms: u64) -> Option<ConversionJob> {
         if self.config.preview_count == 0 || self.classification() != InputClass::Composing || self.converting
-            || self.restored_original || !self.composer.is_kana()
+            || self.restored_original || (!self.composer.is_kana() && !crate::romaji::correction_eligible(self.composer.raw()))
             || !self.composer.pending_suffix().is_empty()
         {
             return None;
@@ -499,7 +504,7 @@ impl Engine {
 
         // Non-kana input (ASCII/URL/code/literal) never goes to the neural
         // converter; keep the original text as the fallback candidate.
-        if !crate::romaji::is_kana_reading(&original_reading) {
+        if !crate::romaji::is_kana_reading(&original_reading) && !crate::romaji::correction_eligible(&raw) {
             let _ = self.scheduler.invalidate();
             self.converting = true;
             self.mode = Mode::Converting;
@@ -740,6 +745,9 @@ impl Engine {
                 }
             }
             TypoDecision::PresentSuggestions => {
+                if !crate::romaji::is_kana_reading(&meta.original_reading) {
+                    append_fallback(&mut ordered, &meta.raw, &meta.original_reading);
+                }
                 if orig_ok.is_empty() {
                     for c in &corrected_list {
                         push_unique(&mut ordered, c.clone());
@@ -777,6 +785,15 @@ impl Engine {
         }
         append_fallback(&mut ordered, &meta.raw, &meta.original_reading);
         self.rank_history(&mut ordered[user_count..], &meta.original_reading);
+        // A high-confidence correction can fill the entire list. Keep a way
+        // to select the literal input even when the model returns many rows.
+        if !crate::romaji::is_kana_reading(&meta.original_reading) && self.config.max_candidates > 1 {
+            if let Some(i) = ordered.iter().position(|c| c.surface == meta.raw) {
+                if i >= self.config.max_candidates {
+                    ordered.swap(i, self.config.max_candidates - 1);
+                }
+            }
+        }
         ordered.truncate(self.config.max_candidates);
         if ordered.is_empty() {
             append_fallback(&mut ordered, &meta.raw, &meta.original_reading);
@@ -795,11 +812,20 @@ impl Engine {
         (ordered, fallback_used, reason)
     }
 
+    fn history_key(candidate: &Candidate, original: &str) -> String {
+        if candidate.typo_confidence.is_some() {
+            format!("typo:{}", candidate.reading)
+        } else {
+            original.to_owned()
+        }
+    }
+
     fn rank_history(&self, candidates: &mut [Candidate], reading: &str) {
         if self.protected || !self.history.is_enabled() { return; }
         let now = History::now_secs();
         candidates.sort_by_cached_key(|c| {
-            std::cmp::Reverse(self.history.score(reading, &c.surface, now, false).to_bits())
+            let key = Self::history_key(c, reading);
+            std::cmp::Reverse(self.history.score(&key, &c.surface, now, false).to_bits())
         });
     }
 
@@ -887,11 +913,13 @@ impl Engine {
         }
         let index = self.selected.min(self.candidates.len() - 1);
         let candidate = self.candidates[index].clone();
-        let reading = self.reading().to_string();
+        let corrected = candidate.typo_confidence.is_some();
+        let reading = if corrected { &candidate.reading } else { self.reading() };
+        let key = Self::history_key(&candidate, reading);
         let surface = candidate.surface;
-        if explicit && crate::romaji::is_kana_reading(&reading) && candidate.source != "fallback-literal" {
-            self.history.record_selection(&reading, &surface, glint_history::now_unix_ms(),
-                self.protected, candidate.typo_confidence.is_some());
+        if explicit && crate::romaji::is_kana_reading(reading) && candidate.source != "fallback-literal" {
+            self.history.record_selection(&key, &surface, glint_history::now_unix_ms(),
+                self.protected, corrected);
         }
         self.reset_composition();
         self.pending_commit = Some(surface.clone());
@@ -987,7 +1015,7 @@ fn append_fallback(out: &mut Vec<Candidate>, raw: &str, original_reading: &str) 
             });
         }
     }
-    if !raw.is_empty() && raw != original_reading {
+    if !raw.is_empty() {
         push_unique(
             out,
             Candidate {
@@ -997,17 +1025,6 @@ fn append_fallback(out: &mut Vec<Candidate>, raw: &str, original_reading: &str) 
                 } else {
                     raw.to_string()
                 },
-                score: 0.0,
-                source: "fallback-literal".to_string(),
-                typo_confidence: None,
-            },
-        );
-    } else if !raw.is_empty() && out.is_empty() {
-        push_unique(
-            out,
-            Candidate {
-                surface: raw.to_string(),
-                reading: raw.to_string(),
                 score: 0.0,
                 source: "fallback-literal".to_string(),
                 typo_confidence: None,
@@ -1105,6 +1122,16 @@ mod tests {
     }
 
     #[test]
+    fn literal_romaji_can_reach_correction_but_identifiers_stay_literal() {
+        for raw in ["qhenkan", "abc.txt", "https://a.b", "my_var", "FooBar"] {
+            let mut engine = test_engine(TypoResult::keep(raw, "mock"));
+            type_text(&mut engine, raw);
+            let job = engine.key(KeyInput::Space, 0, 50).job;
+            assert_eq!(job.is_some(), raw == "qhenkan", "{raw}");
+        }
+    }
+
+    #[test]
     fn preview_skips_partial_romaji_and_rejects_stale_results() {
         let mut engine = test_engine(TypoResult::keep("きょう", "mock"));
         type_text(&mut engine, "kyou");
@@ -1117,9 +1144,10 @@ mod tests {
         assert_eq!(engine.preedit(), "きょうh");
         type_text(&mut engine, "a");
         let job = engine.preview(180).unwrap();
-        assert!(engine.key(KeyInput::Space, 0, 181).job.is_none());
+        let explicit = engine.key(KeyInput::Space, 0, 181).job.unwrap();
+        assert_ne!(job.generation, explicit.generation);
         assert_eq!(engine.classification(), InputClass::Converting);
-        engine.apply_result(ok_result(job.generation, vec![Ok(vec![])]), 190);
+        engine.apply_result(ok_result(explicit.generation, vec![Ok(vec![])]), 190);
         assert!(!engine.candidates().is_empty());
     }
 
@@ -1312,6 +1340,10 @@ mod tests {
         assert!(events & EVENT_CANDIDATES != 0);
         assert!(high.candidates()[0].source.starts_with("mitsume-corrected"));
         assert!(high.take_commit().is_none(), "high confidence must not auto-commit");
+        high.commit_selected();
+        assert_eq!(high.history.entries()[0].reading, "typo:へんかん");
+        assert_eq!(high.history.score("へんか", "変換", History::now_secs(), false), 0.);
+        assert_eq!(high.history.score("へんかん", "変換", History::now_secs(), false), 0.);
     }
 
     #[test]

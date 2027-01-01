@@ -62,11 +62,10 @@ OnDemand=False
 CONF
 sed -i 's/^OnDemand=True$/OnDemand=False/' "$tmp/data/fcitx5/addon/glint-ime.conf"
 
-# Isolated Glint config: prefer the local Mitsume assets when resolved, and
-# give the async worker enough headroom for the first model load.
+# Exercise the normal deadline and learning settings in disposable XDG directories.
 {
   echo '[conversion]'
-  echo 'deadline_ms = 4000'
+  echo 'deadline_ms = 250'
   echo 'max_candidates = 8'
   echo '[keys]'
   echo 'layout = "us"'
@@ -77,7 +76,7 @@ sed -i 's/^OnDemand=True$/OnDemand=False/' "$tmp/data/fcitx5/addon/glint-ime.con
   echo 'threads = 2'
   echo 'lm_quant = 3'
   echo '[history]'
-  echo 'enabled = false'
+  echo 'enabled = true'
   echo '[theme]'
   echo 'id = "auto"'
 } >"$tmp/config/glint-ime/config.toml"

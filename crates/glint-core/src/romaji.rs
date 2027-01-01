@@ -225,6 +225,11 @@ pub fn normalize_hiragana(text: &str) -> String {
         .collect()
 }
 
+pub fn correction_eligible(raw: &str) -> bool {
+    (3..=32).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_lowercase())
+        && raw.contains(['a', 'i', 'u', 'e', 'o'])
+}
+
 /// A kana reading can contain long vowel marks and Japanese punctuation.
 pub fn is_kana_reading(text: &str) -> bool {
     !text.is_empty()

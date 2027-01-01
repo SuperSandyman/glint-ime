@@ -21,6 +21,11 @@ pub trait ConversionAdapter: Send {
         None
     }
 
+    fn convert_pending(&mut self, request: &ConversionRequest, work: &crate::runtime::Work)
+        -> Result<Vec<Candidate>, ConversionError> {
+        if work.live { self.convert_live(request) } else { self.convert(request) }
+    }
+
     fn convert_live(&mut self, request: &ConversionRequest) -> Result<Vec<Candidate>, ConversionError> {
         self.convert(request)
     }

@@ -4,6 +4,7 @@ use glint_core::{
     conversion::ConversionAdapter,
     dictionary::{DictionaryEntry, DictionaryLookup},
     history::History,
+    runtime::Work,
     session::Session,
     types::{Candidate, ConversionError, ConversionRequest},
     typo::{TypoDecision, TypoEngine, TypoResult, TypoSuggestion},
@@ -16,7 +17,48 @@ use std::{
     time::SystemTime,
 };
 
-type Model = Mutex<GlintMitsume>;
+// Explicit conversions first, newest submission first within each class.
+struct Model {
+    engine: Mutex<GlintMitsume>,
+    waiting: Mutex<std::collections::BTreeSet<(bool, std::cmp::Reverse<u64>)>>,
+    wake: std::sync::Condvar,
+}
+impl Model {
+    fn run<T>(
+        &self,
+        work: &Work,
+        convert: impl FnOnce(&mut GlintMitsume) -> Result<T, ConversionError>,
+    ) -> Result<T, ConversionError> {
+        let ticket = (work.live, std::cmp::Reverse(work.serial));
+        let mut waiting = self.waiting.lock().unwrap();
+        waiting.insert(ticket);
+        while work.valid() {
+            if waiting.first() == Some(&ticket) {
+                if let Ok(mut engine) = self.engine.try_lock() {
+                    waiting.remove(&ticket);
+                    drop(waiting);
+                    let result = if work.valid() {
+                        convert(&mut engine)
+                    } else {
+                        Err(ConversionError::DeadlineExceeded)
+                    };
+                    drop(engine);
+                    self.wake.notify_all();
+                    return result;
+                }
+            }
+            // Cancellation comes from a different session-local lock.
+            waiting = self
+                .wake
+                .wait_timeout(waiting, std::time::Duration::from_millis(3))
+                .unwrap()
+                .0;
+        }
+        waiting.remove(&ticket);
+        self.wake.notify_all();
+        Err(ConversionError::DeadlineExceeded)
+    }
+}
 static MODELS: Mutex<Vec<(ModelSpec, Weak<Model>)>> = Mutex::new(Vec::new());
 
 struct Backend {
@@ -39,7 +81,11 @@ fn shared_model(config: &Config) -> Arc<Model> {
         .find(|(s, _)| s == &spec)
         .and_then(|(_, m)| m.upgrade())
         .unwrap_or_else(|| {
-            let m = Arc::new(Mutex::new(GlintMitsume::new(spec.clone())));
+            let m = Arc::new(Model {
+                engine: Mutex::new(GlintMitsume::new(spec.clone())),
+                waiting: Default::default(),
+                wake: Default::default(),
+            });
             models.push((spec, Arc::downgrade(&m)));
             m
         });
@@ -89,19 +135,33 @@ impl ConversionAdapter for Backend {
         "mitsume"
     }
     fn convert(&mut self, r: &ConversionRequest) -> Result<Vec<Candidate>, ConversionError> {
-        self.model.lock().unwrap().convert(r)
+        self.model.engine.lock().unwrap().convert(r)
     }
     fn convert_live(&mut self, r: &ConversionRequest) -> Result<Vec<Candidate>, ConversionError> {
-        self.model.lock().unwrap().convert_live(r)
+        self.model.engine.lock().unwrap().convert_live(r)
+    }
+    fn convert_pending(
+        &mut self,
+        r: &ConversionRequest,
+        work: &Work,
+    ) -> Result<Vec<Candidate>, ConversionError> {
+        self.model.run(work, |engine| {
+            if work.live {
+                engine.convert_live(r)
+            } else {
+                engine.convert(r)
+            }
+        })
     }
     fn correct(&self, r: &ConversionRequest) -> Option<TypoResult> {
-        if !(3..=32).contains(&r.raw.len()) || !r.raw.bytes().all(|c| c.is_ascii_alphabetic()) {
+        if !glint_core::romaji::correction_eligible(&r.raw) {
             return None;
         }
         let engine = self.corrector.as_ref()?;
-        let request = glint_typo::TypoRequest::new(&r.raw)
-            .with_original_reading(&r.reading)
-            .with_left_context(&r.context);
+        let mut request = glint_typo::TypoRequest::new(&r.raw).with_left_context(&r.context);
+        if glint_core::romaji::is_kana_reading(&r.reading) {
+            request = request.with_original_reading(&r.reading);
+        }
         let result = engine.analyze(&request).ok()?;
         let decision = match result.decision {
             glint_typo::TypoDecision::KeepOriginal => return None,
@@ -180,14 +240,20 @@ impl Index {
 
 struct Packs {
     shards: Arc<Vec<std::sync::OnceLock<Index>>>,
-    loader: Option<std::thread::JoinHandle<()>>,
 }
-impl Drop for Packs {
-    fn drop(&mut self) {
-        // No code may keep running after the Fcitx addon is unloaded.
-        if let Some(worker) = self.loader.take() {
-            let _ = worker.join();
-        }
+// Reload drops the old shard references immediately. Only addon unload
+// must wait for outstanding code before dlclose.
+static LOADERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+fn spawn_loader(load: impl FnOnce() + Send + 'static) {
+    let mut loaders = LOADERS.lock().unwrap();
+    loaders.retain(|h| !h.is_finished());
+    loaders.push(std::thread::spawn(load));
+}
+#[no_mangle]
+pub extern "C" fn glint_dictionary_shutdown() {
+    let handles = std::mem::take(&mut *LOADERS.lock().unwrap_or_else(|e| e.into_inner()));
+    for worker in handles {
+        let _ = worker.join();
     }
 }
 fn packs(background: bool) -> Arc<Packs> {
@@ -232,13 +298,16 @@ fn packs(background: bool) -> Arc<Packs> {
             }
         }
     };
-    let loader = if background && !shards.is_empty() {
-        Some(std::thread::spawn(load))
+    // A session can observe a new state.json before Fcitx requests reload.
+    let replacing = cache
+        .as_ref()
+        .is_some_and(|(_, _, old)| old.strong_count() > 0);
+    if (background || replacing) && !shards.is_empty() {
+        spawn_loader(load);
     } else {
         load();
-        None
-    };
-    let shared = Arc::new(Packs { shards, loader });
+    }
+    let shared = Arc::new(Packs { shards });
     *cache = Some((root, stamp, Arc::downgrade(&shared)));
     shared
 }
@@ -288,7 +357,45 @@ impl DictionaryLookup for Lookup {
                 });
             }
         }
+        // Try a term followed by a particle without enumerating every substring.
+        // Keep the rest verbatim, and leave full matches and model output first.
+        if out.is_empty() && glint_core::romaji::is_kana_reading(&key) {
+            if let Some(word) = self.term_with_tail(&key) {
+                out.push(word);
+            }
+        }
         out
+    }
+}
+impl Lookup {
+    fn term_with_tail(&self, key: &str) -> Option<DictionaryEntry> {
+        for (i, _) in key
+            .char_indices()
+            .skip(4)
+            .take(16)
+            .filter(|(_, c)| "はをがにでとのもへ".contains(*c))
+            .take(2)
+        {
+            let (term, tail) = key.split_at(i);
+            let best = self.user.matches(term).next().or_else(|| {
+                self.packs
+                    .shards
+                    .iter()
+                    .filter_map(|s| s.get()?.matches(term).next())
+                    .min()
+            });
+            if let Some((cost, surface)) = best {
+                if surface != term {
+                    return Some(DictionaryEntry {
+                        reading: key.into(),
+                        surface: format!("{surface}{tail}"),
+                        cost: cost.into(),
+                        source: "pack".into(),
+                    });
+                }
+            }
+        }
+        None
     }
 }
 pub(super) fn load_dictionary() -> Box<dyn DictionaryLookup> {
@@ -328,6 +435,84 @@ pub fn build_session(config: Config) -> Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_packs_does_not_wait_for_loader() {
+        let old = Packs {
+            shards: Arc::default(),
+        };
+        let dest = old.shards.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_loader(move || {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(dest);
+        });
+        drop(old);
+        tx.send(()).expect("loader must still be waiting");
+        glint_dictionary_shutdown();
+    }
+
+    #[test]
+    fn waiting_inference_skips_stale_work_and_prefers_explicit_then_newest() {
+        use std::sync::atomic::AtomicU64;
+        let model = shared_model(&Config {
+            model_id: "queue-test".into(),
+            ..Config::default()
+        });
+        let lock = model.engine.lock().unwrap();
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let cancelled = Arc::new(AtomicU64::new(0));
+            for i in 0..4 {
+                let current = if i == 0 {
+                    cancelled.clone()
+                } else {
+                    Arc::default()
+                };
+                let work = Work::new(current, i != 2, 3000);
+                let (m, seen) = (&model, &order);
+                scope.spawn(move || {
+                    let result = m.run(&work, |_| {
+                        seen.lock().unwrap().push(i);
+                        Ok(())
+                    });
+                    assert_eq!(result.is_ok(), i != 0);
+                });
+            }
+            let start = std::time::Instant::now();
+            while model.waiting.lock().unwrap().len() != 4 {
+                assert!(start.elapsed().as_secs() < 2);
+                std::thread::yield_now();
+            }
+            cancelled.store(0, std::sync::atomic::Ordering::Release);
+            let expired = Work::new(Arc::default(), false, 1);
+            assert!(model.run(&expired, |_| Ok(())).is_err());
+            drop(lock);
+        });
+        assert_eq!(order.into_inner().unwrap(), [2, 3, 1]);
+    }
+
+    #[test]
+    fn term_before_particle_keeps_following_text() {
+        let lookup = Lookup {
+            user: Index {
+                text: "すいろん推論".into(),
+                words: vec![Word {
+                    start: 0,
+                    split: 12,
+                    end: 18,
+                    cost: 1,
+                }],
+            },
+            packs: Arc::new(Packs {
+                shards: Arc::default(),
+            }),
+        };
+        assert_eq!(
+            lookup.term_with_tail("すいろんをためす").unwrap().surface,
+            "推論をためす"
+        );
+    }
 
     #[test]
     fn same_model_is_shared_only_for_matching_runtime_options() {

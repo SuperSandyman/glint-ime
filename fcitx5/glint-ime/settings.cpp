@@ -126,7 +126,7 @@ class Settings : public QDialog {
             "テーマを選ぶと Mozc を含む Fcitx 5 全体に適用され、明暗の自動切替がオフになります。");
         note->setWordWrap(true);
         form->addRow(note);
-        auto glow = check(form, "候補の選択時に光をフェードさせる（X11 独自表示）", "theme.glow_enabled");
+        auto glow = check(form, "候補の選択時に光をフェードさせる（Wayland 独自表示）", "theme.glow_enabled");
         auto duration = number(form, "アニメーションの長さ", "theme.glow_duration_ms", 120, 180, " ms");
         auto strength = number(form, "ハイライトの強さ", "theme.glow_intensity", 0, 35, " %");
         auto reduce = check(form, "動きを抑える（アニメーションを停止）", "theme.reduce_motion");

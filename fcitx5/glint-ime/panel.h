@@ -1,19 +1,29 @@
 #pragma once
 
-#include <cairo-xcb.h>
 #include <pango/pangocairo.h>
-#include <xcb/xcb.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <wayland_public.h>
+#include "input-method.h"
 
-// Only for clients with root-window caret coordinates. A Wayland surface's
-// relative rectangle must never be interpreted as an X11 screen position.
+// Use the existing input-method connection. Only the compositor knows the
+// global caret position. Other frontends keep Fcitx's normal input panel.
 class GlintPanel {
     using Color = uint32_t;
     Color background_, foreground_, selection_, text_, border_, accent_;
-    xcb_connection_t *conn_ = nullptr;
-    xcb_screen_t *screen_ = nullptr;
-    xcb_visualtype_t *visual_ = nullptr;
-    xcb_window_t window_ = 0;
-    std::unique_ptr<fcitx::EventSourceIO> watch_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::WaylandConnectionCreated>> created_;
+    std::unique_ptr<fcitx::HandlerTableEntry<fcitx::WaylandConnectionClosed>> closed_;
+    wl_display *display_ = nullptr;
+    fcitx::FocusGroup *group_ = nullptr;
+    wl_registry *registry_ = nullptr;
+    wl_compositor *compositor_ = nullptr;
+    wl_shm *shm_ = nullptr;
+    zwp_input_panel_v1 *panel_ = nullptr;
+    wl_surface *window_ = nullptr;
+    zwp_input_panel_surface_v1 *role_ = nullptr;
+    wl_seat *seat_ = nullptr;
+    wl_pointer *pointer_ = nullptr;
+    int row_ = -1;
     fcitx::InputContext *owner_ = nullptr;
     std::function<void(int)> select_;
     std::vector<std::string> rows_;
@@ -21,52 +31,84 @@ class GlintPanel {
     int selected_ = -1, width_ = 0, height_ = 0, rowHeight_ = 0;
     double alpha_ = 0;
 
-    bool connect(fcitx::EventLoop &loop) {
-        if (conn_) return window_ && !xcb_connection_has_error(conn_);
-        int index = 0;
-        conn_ = xcb_connect(nullptr, &index);
-        if (!conn_ || xcb_connection_has_error(conn_)) return false;
-        auto screens = xcb_setup_roots_iterator(xcb_get_setup(conn_));
-        while (index-- && screens.rem) xcb_screen_next(&screens);
-        if (!screens.rem) return false;
-        screen_ = screens.data;
-        for (auto d = xcb_screen_allowed_depths_iterator(screen_); d.rem; xcb_depth_next(&d)) {
-            for (auto v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
-                if (v.data->visual_id == screen_->root_visual) visual_ = v.data;
-            }
-        }
-        if (!visual_) return false;
-        window_ = xcb_generate_id(conn_);
-        const uint32_t attrs[] = {1, XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_BUTTON_PRESS};
-        xcb_create_window(conn_, screen_->root_depth, window_, screen_->root, 0, 0, 1, 1, 0,
-                          XCB_WINDOW_CLASS_INPUT_OUTPUT, screen_->root_visual,
-                          XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK, attrs);
-        watch_ = loop.addIOEvent(xcb_get_file_descriptor(conn_), fcitx::IOEventFlag::In,
-            [this](auto *, int, auto) {
-                while (auto *event = xcb_poll_for_event(conn_)) {
-                    const auto type = event->response_type & 127;
-                    if (owner_ && type == XCB_EXPOSE) paint();
-                    if (owner_ && type == XCB_BUTTON_PRESS && select_) {
-                        auto *press = reinterpret_cast<xcb_button_press_event_t *>(event);
-                        int i = press->event_y / rowHeight_ - 1;
-                        if (press->detail == 1 && i >= 0 && i < int(rows_.size())) {
-                            auto click = select_;
-                            click(i);
-                        }
-                    }
-                    free(event);
+
+    void disconnect() {
+        if (owner_) hide(owner_);
+        if (pointer_) wl_pointer_destroy(std::exchange(pointer_, nullptr));
+        if (seat_) wl_seat_destroy(std::exchange(seat_, nullptr));
+        if (panel_) zwp_input_panel_v1_destroy(std::exchange(panel_, nullptr));
+        if (shm_) wl_shm_destroy(std::exchange(shm_, nullptr));
+        if (compositor_) wl_compositor_destroy(std::exchange(compositor_, nullptr));
+        if (registry_) wl_registry_destroy(std::exchange(registry_, nullptr));
+        display_ = nullptr;
+        group_ = nullptr;
+    }
+
+    void pointer(bool enabled) {
+        if (!enabled && pointer_) wl_pointer_destroy(std::exchange(pointer_, nullptr));
+        if (!enabled || pointer_) return;
+        static const wl_pointer_listener events = {
+            .enter = [](void *data, wl_pointer *, uint32_t, wl_surface *s, wl_fixed_t, wl_fixed_t y) {
+                auto &p = *static_cast<GlintPanel *>(data);
+                p.row_ = s == p.window_ ? wl_fixed_to_int(y) / p.rowHeight_ - 1 : -1;
+            },
+            .leave = [](void *data, wl_pointer *, uint32_t, wl_surface *) {
+                static_cast<GlintPanel *>(data)->row_ = -1;
+            },
+            .motion = [](void *data, wl_pointer *, uint32_t, wl_fixed_t, wl_fixed_t y) {
+                auto &p = *static_cast<GlintPanel *>(data);
+                if (p.owner_) p.row_ = wl_fixed_to_int(y) / p.rowHeight_ - 1;
+            },
+            .button = [](void *data, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
+                auto &p = *static_cast<GlintPanel *>(data);
+                if (button == 0x110 && state == WL_POINTER_BUTTON_STATE_PRESSED &&
+                    p.row_ >= 0 && p.row_ < int(p.rows_.size())) {
+                    auto select = p.select_;
+                    select(p.row_);
                 }
-                return !xcb_connection_has_error(conn_);
-            });
-        return true;
+            },
+            .axis = [](void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {},
+        };
+        pointer_ = wl_seat_get_pointer(seat_);
+        wl_pointer_add_listener(pointer_, &events, this);
+    }
+
+    static void global(void *data, wl_registry *registry, uint32_t name, const char *iface, uint32_t) {
+        auto &p = *static_cast<GlintPanel *>(data);
+        auto bind = [&](auto *&object, const wl_interface &type) {
+            if (object || std::strcmp(iface, type.name)) return false;
+            object = static_cast<std::remove_reference_t<decltype(object)>>(wl_registry_bind(registry, name, &type, 1));
+            return true;
+        };
+        bind(p.compositor_, wl_compositor_interface);
+        bind(p.shm_, wl_shm_interface);
+        bind(p.panel_, zwp_input_panel_v1_interface);
+        if (bind(p.seat_, wl_seat_interface)) {
+            static const wl_seat_listener caps = {
+                .capabilities = [](void *data, wl_seat *, uint32_t flags) {
+                    static_cast<GlintPanel *>(data)->pointer(flags & WL_SEAT_CAPABILITY_POINTER);
+                },
+            };
+            wl_seat_add_listener(p.seat_, &caps, data);
+        }
     }
 
     static void color(cairo_t *cr, Color c, double alpha = 1) {
         cairo_set_source_rgba(cr, (c >> 16) / 255., ((c >> 8) & 255) / 255., (c & 255) / 255., alpha);
     }
 
-    void paint() {
-        auto *surface = cairo_xcb_surface_create(conn_, window_, visual_, width_, height_);
+    bool paint() {
+        const int stride = width_ * 4, size = stride * height_;
+        int fd = memfd_create("glint-panel", MFD_CLOEXEC);
+        if (fd < 0) return false;
+        if (ftruncate(fd, size)) { close(fd); return false; }
+        auto *pixels = static_cast<unsigned char *>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+        if (pixels == MAP_FAILED) { close(fd); return false; }
+        auto *pool = wl_shm_create_pool(shm_, fd, size);
+        close(fd);
+        auto *buffer = wl_shm_pool_create_buffer(pool, 0, width_, height_, stride, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_pool_destroy(pool);
+        auto *surface = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_ARGB32, width_, height_, stride);
         auto *cr = cairo_create(surface);
         cairo_push_group(cr);
         color(cr, background_);
@@ -108,14 +150,36 @@ class GlintPanel {
         cairo_paint(cr);
         cairo_destroy(cr);
         cairo_surface_destroy(surface);
-        xcb_flush(conn_);
+        munmap(pixels, size);
+        wl_surface_attach(window_, buffer, 0, 0);
+        wl_surface_damage(window_, 0, 0, width_, height_);
+        wl_surface_commit(window_);
+        // One immutable allocation per frame. The compositor retains its mapping.
+        wl_buffer_destroy(buffer);
+        return true;
     }
 
 public:
-    ~GlintPanel() {
-        watch_.reset();
-        if (conn_) xcb_disconnect(conn_);
+    void init(fcitx::AddonInstance *wayland) {
+        if (!wayland) return;
+        created_ = wayland->call<fcitx::IWaylandModule::addConnectionCreatedCallback>(
+            [this](const std::string &, wl_display *display, fcitx::FocusGroup *group) {
+                attach(display, group);
+            });
+        closed_ = wayland->call<fcitx::IWaylandModule::addConnectionClosedCallback>(
+            [this](const std::string &, wl_display *display) {
+                if (display == display_) disconnect();
+            });
     }
+    void attach(wl_display *display, fcitx::FocusGroup *group) {
+        if (display_) return;
+        display_ = display;
+        group_ = group;
+        static const wl_registry_listener listener = {global, [](void *, wl_registry *, uint32_t) {}};
+        registry_ = wl_display_get_registry(display);
+        wl_registry_add_listener(registry_, &listener, this);
+    }
+    ~GlintPanel() { disconnect(); }
     void theme(const std::string &id) {
         auto get = [&](const char *role) {
             char *hex = glint_theme_color(id.c_str(), role);
@@ -132,8 +196,9 @@ public:
         owner_=nullptr;
         select_={};
         rows_.clear();
-        xcb_unmap_window(conn_,window_);
-        xcb_flush(conn_);
+        row_ = -1;
+        zwp_input_panel_surface_v1_destroy(std::exchange(role_, nullptr));
+        wl_surface_destroy(std::exchange(window_, nullptr));
     }
     void frame(fcitx::InputContext *ic, double alpha) {
         if (ic == owner_ && alpha_ != alpha) {
@@ -141,13 +206,17 @@ public:
             paint();
         }
     }
-    bool show(fcitx::EventLoop &loop, fcitx::InputContext *ic, const std::vector<std::string> &items,
+    bool show(fcitx::InputContext *ic, const std::vector<std::string> &items,
               const std::string &hint, int selected, double alpha, std::function<void(int)> select) {
         const auto &rect = ic->cursorRect();
-        if (!ic->hasFocus() || !std::getenv("DISPLAY") || !ic->display().starts_with("x11:") ||
-            ic->capabilityFlags().test(fcitx::CapabilityFlag::RelativeRect) ||
-            ic->capabilityFlags().test(fcitx::CapabilityFlag::ClientSideInputPanel) ||
-            rect.height() <= 0 || !connect(loop)) return false;
+        if (!ic->hasFocus() || !panel_ || !shm_ || !compositor_ || ic->focusGroup() != group_ ||
+            ic->frontendName() != "wayland" ||
+            ic->capabilityFlags().test(fcitx::CapabilityFlag::ClientSideInputPanel)) return false;
+        if (!window_) {
+            window_ = wl_compositor_create_surface(compositor_);
+            role_ = zwp_input_panel_v1_get_input_panel_surface(panel_, window_);
+            zwp_input_panel_surface_v1_set_overlay_panel(role_);
+        }
         owner_=ic;
         hint_=hint;
         selected_=selected;
@@ -162,16 +231,8 @@ public:
             chars=std::max(chars, int(g_utf8_strlen(rows_.back().c_str(), -1)));
         }
         selected_-=first;
-        width_=std::min({chars*rowHeight_*3/5+24, 640, int(screen_->width_in_pixels)});
+        width_=std::min(chars*rowHeight_*3/5+24, 640);
         height_=(rows_.size()+1)*rowHeight_+5;
-        int x=std::clamp(rect.left(),0,screen_->width_in_pixels-width_);
-        int y=rect.bottom()+4;
-        if (y+height_>screen_->height_in_pixels) y=std::max(0,rect.top()-height_-4);
-        uint32_t geometry[]={uint32_t(x),uint32_t(y),uint32_t(width_),uint32_t(height_),XCB_STACK_MODE_ABOVE};
-        xcb_configure_window(conn_,window_,XCB_CONFIG_WINDOW_X|XCB_CONFIG_WINDOW_Y|
-            XCB_CONFIG_WINDOW_WIDTH|XCB_CONFIG_WINDOW_HEIGHT|XCB_CONFIG_WINDOW_STACK_MODE,geometry);
-        xcb_map_window(conn_,window_);
-        paint();
-        return true;
+        return paint();
     }
 };

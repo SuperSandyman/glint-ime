@@ -37,9 +37,12 @@ impl Session {
     }
 
     pub fn key(&mut self, key: KeyInput, modifiers: u32, now_ms: u64) -> bool {
+        let generation = self.generation();
         let result = self.engine.key(key, modifiers, now_ms);
         if let Some(job) = result.job {
             self.runtime.submit(job);
+        } else if self.generation() != generation {
+            self.runtime.cancel();
         }
         self.pending_events |= result.events;
         result.handled
@@ -55,7 +58,9 @@ impl Session {
     /// results. Must be called from the UI event loop timer, never blocks.
     pub fn poll(&mut self, now_ms: u64) -> u32 {
         let mut events = std::mem::take(&mut self.pending_events);
-        events |= self.engine.tick(now_ms);
+        let tick = self.engine.tick(now_ms);
+        if tick != 0 { self.runtime.cancel(); }
+        events |= tick;
         while let Some(result) = self.runtime.try_recv() {
             events |= self.engine.apply_result(result, now_ms);
         }
@@ -114,10 +119,12 @@ impl Session {
     }
 
     pub fn commit_current(&mut self) -> Option<String> {
+        self.runtime.cancel();
         self.engine.commit_current()
     }
 
     pub fn cancel(&mut self, now_ms: u64) -> bool {
+        self.runtime.cancel();
         self.engine.cancel(now_ms)
     }
 
@@ -138,6 +145,7 @@ impl Session {
     }
 
     pub fn set_protected(&mut self, protected: bool) {
+        if protected { self.runtime.cancel(); }
         self.engine.set_protected(protected);
     }
 

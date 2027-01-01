@@ -7,7 +7,7 @@
 //    Rust worker; key events return immediately and a one-shot timer polls
 //    glint_session_poll only while pending work / a glow animation exists.
 //    When idle no timer is armed (idle drawing stopped).
-//  * Glint draws at absolute X11 carets, with Fcitx handling relative and
+//  * Glint uses Wayland input panels, with Fcitx handling other and
 //    client-side panels. Animation frames never rewrite the client preedit.
 
 #include <algorithm>
@@ -206,6 +206,7 @@ public:
         const char *diagEnv = std::getenv("GLINT_ADDON_DIAG");
         diag_ = diagEnv && diagEnv[0] != '\0' && std::strcmp(diagEnv, "0") != 0;
 
+        panel_.init(instance_->addonManager().addon("wayland", false));
         packs_.reset(glint_dictionary_preload());
         initConfigSignature();
         refreshTheme();
@@ -278,6 +279,8 @@ public:
             timer_.reset();
         }
         states_.clear();
+        packs_.reset();
+        glint_dictionary_shutdown();
     }
 
     std::vector<fcitx::InputMethodEntry> listInputMethods() override {
@@ -988,7 +991,7 @@ private:
                 list->setGlobalCursorIndex(static_cast<int>(index));
                 hint = "[" + std::to_string(index + 1) + "/" + std::to_string(total) + "]";
             }
-            const bool custom = inlinePreedit && panel_.show(instance_->eventLoop(), ic, surfaces,
+            const bool custom = inlinePreedit && panel_.show(ic, surfaces,
                 hint, preview ? -1 : static_cast<int>(selected), preview ? 0 : state.alpha,
                 [this, ic, generation](int i) { selectAndCommit(ic, i, generation); });
             state.customPreview = custom && preview;
