@@ -21,11 +21,7 @@ class GlintPanel {
     zwp_input_panel_v1 *panel_ = nullptr;
     wl_surface *window_ = nullptr;
     zwp_input_panel_surface_v1 *role_ = nullptr;
-    wl_seat *seat_ = nullptr;
-    wl_pointer *pointer_ = nullptr;
-    int row_ = -1;
     fcitx::InputContext *owner_ = nullptr;
-    std::function<void(int)> select_;
     std::vector<std::string> rows_;
     std::string hint_;
     int selected_ = -1, width_ = 0, height_ = 0, rowHeight_ = 0;
@@ -34,43 +30,12 @@ class GlintPanel {
 
     void disconnect() {
         if (owner_) hide(owner_);
-        if (pointer_) wl_pointer_destroy(std::exchange(pointer_, nullptr));
-        if (seat_) wl_seat_destroy(std::exchange(seat_, nullptr));
         if (panel_) zwp_input_panel_v1_destroy(std::exchange(panel_, nullptr));
         if (shm_) wl_shm_destroy(std::exchange(shm_, nullptr));
         if (compositor_) wl_compositor_destroy(std::exchange(compositor_, nullptr));
         if (registry_) wl_registry_destroy(std::exchange(registry_, nullptr));
         display_ = nullptr;
         group_ = nullptr;
-    }
-
-    void pointer(bool enabled) {
-        if (!enabled && pointer_) wl_pointer_destroy(std::exchange(pointer_, nullptr));
-        if (!enabled || pointer_) return;
-        static const wl_pointer_listener events = {
-            .enter = [](void *data, wl_pointer *, uint32_t, wl_surface *s, wl_fixed_t, wl_fixed_t y) {
-                auto &p = *static_cast<GlintPanel *>(data);
-                p.row_ = s == p.window_ ? wl_fixed_to_int(y) / p.rowHeight_ - 1 : -1;
-            },
-            .leave = [](void *data, wl_pointer *, uint32_t, wl_surface *) {
-                static_cast<GlintPanel *>(data)->row_ = -1;
-            },
-            .motion = [](void *data, wl_pointer *, uint32_t, wl_fixed_t, wl_fixed_t y) {
-                auto &p = *static_cast<GlintPanel *>(data);
-                if (p.owner_) p.row_ = wl_fixed_to_int(y) / p.rowHeight_ - 1;
-            },
-            .button = [](void *data, wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
-                auto &p = *static_cast<GlintPanel *>(data);
-                if (button == 0x110 && state == WL_POINTER_BUTTON_STATE_PRESSED &&
-                    p.row_ >= 0 && p.row_ < int(p.rows_.size())) {
-                    auto select = p.select_;
-                    select(p.row_);
-                }
-            },
-            .axis = [](void *, wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {},
-        };
-        pointer_ = wl_seat_get_pointer(seat_);
-        wl_pointer_add_listener(pointer_, &events, this);
     }
 
     static void global(void *data, wl_registry *registry, uint32_t name, const char *iface, uint32_t) {
@@ -83,14 +48,6 @@ class GlintPanel {
         bind(p.compositor_, wl_compositor_interface);
         bind(p.shm_, wl_shm_interface);
         bind(p.panel_, zwp_input_panel_v1_interface);
-        if (bind(p.seat_, wl_seat_interface)) {
-            static const wl_seat_listener caps = {
-                .capabilities = [](void *data, wl_seat *, uint32_t flags) {
-                    static_cast<GlintPanel *>(data)->pointer(flags & WL_SEAT_CAPABILITY_POINTER);
-                },
-            };
-            wl_seat_add_listener(p.seat_, &caps, data);
-        }
     }
 
     static void color(cairo_t *cr, Color c, double alpha = 1) {
@@ -194,9 +151,7 @@ public:
     void hide(fcitx::InputContext *ic) {
         if (!owner_ || owner_ != ic) return;
         owner_=nullptr;
-        select_={};
         rows_.clear();
-        row_ = -1;
         zwp_input_panel_surface_v1_destroy(std::exchange(role_, nullptr));
         wl_surface_destroy(std::exchange(window_, nullptr));
     }
@@ -207,13 +162,19 @@ public:
         }
     }
     bool show(fcitx::InputContext *ic, const std::vector<std::string> &items,
-              const std::string &hint, int selected, double alpha, std::function<void(int)> select) {
+              const std::string &hint, int selected, double alpha) {
         const auto &rect = ic->cursorRect();
         if (!ic->hasFocus() || !panel_ || !shm_ || !compositor_ || ic->focusGroup() != group_ ||
             ic->frontendName() != "wayland" ||
             ic->capabilityFlags().test(fcitx::CapabilityFlag::ClientSideInputPanel)) return false;
         if (!window_) {
             window_ = wl_compositor_create_surface(compositor_);
+            // ClassicUI receives pointer events for every surface on this
+            // connection and assumes each has an Fcitx WlSurface wrapper.
+            // Keep this raw surface out of hit testing from its first commit.
+            auto *empty = wl_compositor_create_region(compositor_);
+            wl_surface_set_input_region(window_, empty);
+            wl_region_destroy(empty);
             role_ = zwp_input_panel_v1_get_input_panel_surface(panel_, window_);
             zwp_input_panel_surface_v1_set_overlay_panel(role_);
         }
@@ -223,7 +184,6 @@ public:
         alpha_=alpha;
         rowHeight_=std::clamp(rect.height()+10, 30, 56);
         int first=std::max(0,selected)/8*8;
-        select_=[first, select](int i){ select(i+first); };
         rows_.clear();
         int chars=10;
         for (int i=first; i<int(items.size()) && i<first+8; ++i) {

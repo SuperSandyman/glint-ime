@@ -110,6 +110,7 @@ Core が辞書候補＋かな＋原文（literal）フォールバックを提�
 | `id` | `"auto"` | `auto` で `GLINT_THEME_BASE` / `KDE_COLOR_SCHEME` / `COLORSCHEME` / `GTK_THEME` の dark 判定、不能時 `breeze-light`。明示 id は検証後そのまま |
 
 Wayland の input-method-v1 で zwp_input_panel_v1 とインライン入力が利用できる場合、Glint が候補を描画し、コンポジターが配置します。
+独自パネルではキーボードで候補を選択します。クリックやタップは背後のアプリに届きます。
 選択時の光は設定した時間で滑らかに弱まります。input-method-v2、X11、クライアント側で候補を表示する環境などでは
 Fcitx5 の標準表示を使い、アニメーションは行いません。FFI の
 `glint_theme_resolve` / `glint_theme_export_fcitx5` が決定的な `theme.conf` を
