@@ -31,15 +31,18 @@ Fcitx5 のキー処理とタイマー処理は、ネイティブ推論・モデ�
 - `fcitx5/glint-ime/glint.cpp`: `keyEvent()` は `glint_session_key()` を呼び、`glint_session_poll()` は変換待ち・プレビュー待ち・グロー動作中だけ one-shot タイマーで回す。`onTimer()` は `try_recv` 相当の poll と期限確認だけを行い、アイドル時は `timer:idle-stop` でタイマーを解除する。
 - `crates/glint-core/src/runtime.rs`: `ConversionRuntime` は専用スレッド `glint-conversion-worker` でアダプタを実行する。`Session::key()` は `submit()`、`Session::preview()` は live ジョブの `enqueue()`、`Session::poll()` は `try_recv()` で結果を回収する。
 - `crates/glint-mitsume/src/lib.rs`: 共有ライブラリとモデルはワーカースレッドで初回変換時に `dlopen`/open する。UI スレッドから直接呼ばない。
-- `crates/glint-ffi/src/integrated.rs`: 辞書パックは `glint_dictionary_preload()` などで `spawn_loader()` を使い、置き換え時も旧参照を即座に落とす。`glint_dictionary_shutdown()` だけがローダースレッドを join する。
-- `crates/glint-core/src/history.rs`, `crates/glint-history/src/store.rs`: 履歴の書き込みは `AsyncHistory` の専用スレッドへ `try_send` し、入力スレッドはファイルの serialize/fsync/rename を待たない。
+- `crates/glint-ffi/src/integrated.rs`: 辞書パックは `glint_dictionary_preload()` などで `spawn_loader()` を使い、世代トークンで古いローダーをキャンセルする。実行スロットは 1 つに限定し、置き換え時の `glint_dictionary_free()` はローダー完了を待たない。`glint_dictionary_shutdown()` だけがローダースレッドを join する。
+- `crates/glint-core/src/runtime.rs`: `ConversionRuntime::Drop` はワーカーを join せず、停止フラグとキャンセルだけを立てて即座に戻る。イベントループを終了する経路で長時間推論を待たない。明示的な `shutdown()` だけが現在の推論完了を待つ。
+- `crates/glint-core/src/history.rs`, `crates/glint-history/src/store.rs`: 履歴の書き込みは `AsyncHistory` の専用スレッドへ `try_send` し、入力スレッドはファイルの serialize/fsync/rename を待たない。書き手は履歴ファイルごとに共有してプロセス内で再利用し、最後のセッション破棄時も `join` や `fsync` を待たずに送信側だけを閉じる。明示的な `save()` / `flush()` / `shutdown()` が永続化を待つ。
 
 **テスト**
 
 - `fcitx5/glint-ime/testdriver.cpp` の `stageSelectPreview` / `stageLiteral`: キー応答が 100 ms を超えた場合に失敗し、`GLINT_TEST_KEY_RETURN_MS` を出力する。`scripts/check-fcitx5` が `GLINT_TEST_LONG_INPUT=PASS` などを確認する。
 - `crates/glint-ffi/src/lib.rs` の `long_literal_input_and_idle_escape_passthrough`: URL の各打鍵と長い入力でキー処理時間を測り、アイドル時の Escape 透過も確認する。
 - `crates/glint-core/src/runtime.rs` の `worker_processes_job_without_blocking_submit`: submit が戻り、別スレッドで処理されることを確認する。
-- `crates/glint-history/tests/history_tests.rs` の `async_writer_is_non_blocking_flushes_and_persists`: キューへの投入が fsync を待たず、flush/shutdown で永続化されることを確認する。
+- `crates/glint-history/tests/history_tests.rs` の `async_writer_is_non_blocking_flushes_and_persists`、`async_drop_is_non_blocking_and_preserves_queued_records`: キューへの投入と破棄が fsync/join を待たず、flush/shutdown で永続化されることを確認する。
+- `crates/glint-core/src/history.rs` の `last_session_drop_is_non_blocking_and_records_survive_without_duplicate_writer`: 最後のセッション破棄がブロックせず、同一ファイルに重複ライタを作らず記録が残ることを確認する。
+- `crates/glint-core/src/runtime.rs` の `drop_is_non_blocking_while_inference_is_running`、`crates/glint-core/tests/stability.rs` の `session_drop_is_non_blocking_while_conversion_runs`: 長時間推論中の Drop がイベントループを待たせないことを確認する。
 - `crates/glint-ffi/src/integrated.rs` の `dropping_packs_does_not_wait_for_loader`: ローダー実行中に旧パックを破棄しても UI 側の破棄が待たないことを確認する。
 
 ### 2.2 期限・キャンセル・古い世代の破棄
@@ -53,7 +56,8 @@ Fcitx5 のキー処理とタイマー処理は、ネイティブ推論・モデ�
 - `crates/glint-core/src/scheduler.rs`: `Scheduler::begin()` が単調増加の世代を発行し、実行中の要求メタデータと期限を管理する。`accept()` は `Stale`（世代不一致）、`Unknown`（消えた要求）、`Expired`（期限超過）を返し、`invalidate()` と `prune_expired()` が古い要求を落とす。
 - `crates/glint-core/src/runtime.rs`: `Work::valid()` が世代シリアルと `budget_ms` の両方を確認する。新しい投入や `cancel()` は `current` を 0 にして待機中の作業も無効化する。`worker_loop()` は補正前・各リクエスト前・結果送信前に有効性を確認し、無効なら `DeadlineExceeded` を返す。
 - `crates/glint-core/src/engine.rs`: `key()` の文字追加・Backspace・キャンセル等が `invalidate_pending()` を呼ぶ。`tick()` は期限超過時に期限切れ結果を破棄してかな/原文フォールバックを即座に提示する。`apply_result()` は `RejectReason` ごとに古い結果を捨て、`EVENT_STALE_DISCARDED` を返す。
-- `crates/glint-core/src/session.rs`: `key()` で世代が変わって新しいジョブがない場合は `runtime.cancel()` を呼ぶ。`poll()` は `engine.tick()` がイベントを返したら実行中の作業をキャンセルし、`runtime.try_recv()` の結果を `engine.apply_result()` に渡す。
+- `crates/glint-core/src/session.rs`: `key()` で世代が変わって新しいジョブがない場合は `runtime.cancel()` を呼ぶ。`poll()` は `engine.tick()` がイベントを返したら実行中の作業をキャンセルし、`runtime.try_recv()` の結果を `engine.apply_result()` に渡す。`commit_selected()`、`set_mode()`、`set_context()`、`set_protected()`、`reset()` でも世代・保護・文脈の変化に応じて進行中の作業をキャンセルする。
+- `crates/glint-core/src/engine.rs`: `set_context()` は文脈が変わった時点で古い文脈の保留結果を破棄し、`set_mode()` は Off/Direct への切替で隠れた composition と進行中結果を消去する。`reset()` は保護/直接入力では状態を破棄し、通常入力では未確定文字列の確定結果だけを返して保留結果を無効化する。
 - `crates/glint-ffi/src/integrated.rs`: 共有モデルの待機列は `Work` の有効性を見て、無効な要求を評価せず返す。待機中は 3 ms ごとに再確認し、新しい入力や明示変換を優先する。
 - `fcitx5/glint-ime/glint.cpp`: 候補クリックの `selectAndCommit()` は `glint_session_generation()` とクリック時の世代を照合し、ずれていれば確定しない。
 - `crates/glint-core/src/config.rs`: `conversion.deadline_ms` は 10〜10000 ms に制限され、既定は 250 ms。値を外すと警告付きで既定値になる。
@@ -62,6 +66,7 @@ Fcitx5 のキー処理とタイマー処理は、ネイティブ推論・モデ�
 
 - `crates/glint-core/src/scheduler.rs`: `stale_and_expired_results_are_rejected`, `bounded_queue_drops_oldest`, `invalidate_marks_previous_generation_stale`, `prune_expired_removes_old_jobs`。
 - `crates/glint-core/src/engine.rs`: `preview_skips_partial_romaji_and_rejects_stale_results`, `failure_and_expiry_fall_back_to_kana_and_raw`, `expired_result_discarded_and_fallback_applied`, `stale_generation_result_discarded_after_typing_continues`, `cancel_restores_original_raw_preedit`。
+- `crates/glint-core/tests/stability.rs`: `deterministic_random_key_sequences_never_panic_and_settle`, `out_of_order_new_generation_wins_and_old_result_is_not_committed`, `delayed_result_after_cancel_is_not_applied_or_committed`, `delayed_result_after_reset_is_not_applied_or_committed`, `delayed_result_after_protected_is_not_applied_or_committed`, `delayed_result_after_context_focus_switch_is_not_applied_or_committed`, `delayed_result_after_direct_mode_switch_is_not_applied_or_committed`, `deadline_expiry_falls_back_and_discards_late_result`, `reset_commits_preedit_and_invalidates_pending_results`。
 - `crates/glint-ffi/src/lib.rs`: `stale_result_discarded_after_typing_continues_ffi`, `c_abi_flow_falls_back_without_assets_and_cancel_restores_raw`。
 - `crates/glint-ffi/src/integrated.rs`: `waiting_inference_skips_stale_work_and_prefers_explicit_then_newest`。
 - `fcitx5/glint-ime/testdriver.cpp` のプレビュー・途中編集・フォーカス移動の各ステージと `scripts/check-fcitx5` の `GLINT_TEST_MID_EDIT=PASS` など。
@@ -106,8 +111,9 @@ Fcitx5 のキー処理とタイマー処理は、ネイティブ推論・モデ�
 
 **実装**
 
-- `crates/glint-ffi/src/lib.rs`: エクスポート関数は `catch_ptr()` / `catch_int()` / `catch_unwind()` で境界パニックを `NULL` または `-GLINT_ERR_PANIC` に変換する。`NULL` セッションや不正な文字列もエラーコードで返す。
-- `crates/glint-core/src/runtime.rs`: ワーカーは `adapter.correct()` と `adapter.convert_pending()` を `catch_unwind()` で包み、パニックを `ConversionError::Failed("adapter panicked")` として結果に残す。スレッド生成に失敗してもセッションは動き続け、期限確認によるフォールバックが働く。
+- `crates/glint-ffi/src/lib.rs`: エクスポート関数は `catch_ptr()` / `catch_int()` / `catch_unwind()` で境界パニックを `NULL` または `-GLINT_ERR_PANIC` に変換する。`NULL` セッションや不正な文字列もエラーコードで返す。グローバル状態のロックは `lock_unpoisoned()` で poison を回収して継続する。
+- `crates/glint-ffi/src/integrated.rs`: 共有 Mitsume の変換・補正は `MutexGuard` の内側で `catch_unwind()` して panic を `ConversionError::Failed` に変換し、guard を unwind させず poison を残さない。辞書ローダーの panic もスレッド内で捕捉し、モデル・ローダーの失敗後も後続の変換／再読込を継続できる。
+- `crates/glint-core/src/runtime.rs`: ワーカーは `adapter.correct()` と `adapter.convert_pending()` を `catch_unwind()` で包み、パニックを `ConversionError::Failed("adapter panicked")` として結果に残す。ワーカーが異常終了した場合は `worker_finished()` が実行中・待機中のジョブへ失敗結果を返してキューを空にし、以後の投入は worker unavailable の失敗結果で即座に返す。スレッド生成に失敗した場合も同様にキューを残さず、期限確認によるフォールバックが働く。
 - `crates/glint-core/src/engine.rs`: `assemble_candidates()` と `fallback_candidates()` が辞書候補、かな、別表記の「ん」、原文 literal を組み立てて `max_candidates` に切り詰める。変換失敗・期限切れ・利用不可は `last_fallback_reason()` に理由を残し、`EVENT_FALLBACK` を返す。`finish_selection()` はユーザーの選択・確定がなければ確定しない。
 - `crates/glint-mitsume/src/lib.rs`: ライブラリやモデルディレクトリが空・不存在・`dlopen` 失敗・シンボル不足・open 失敗なら `ConversionError::Unavailable` を返し、プロセスを落とさない。
 - `crates/glint-core/src/session.rs`: 同期キー処理で発生したフォールバックイベントは `pending_events` に保持し、次の `poll()` で UI に必ず渡す。
@@ -115,6 +121,8 @@ Fcitx5 のキー処理とタイマー処理は、ネイティブ推論・モデ�
 **テスト**
 
 - `crates/glint-ffi/src/lib.rs`: `null_session_is_handled_without_panic`, `version_and_error_strings`, `c_abi_flow_falls_back_without_assets_and_cancel_restores_raw`, `protected_blocks_composition_and_history_ffi`。
+- `crates/glint-ffi/src/integrated.rs`: `model_panic_inside_lock_is_caught_and_next_conversion_recovers`, `dictionary_loader_cancel_and_panic_are_contained`, `dictionary_shutdown_and_reload_are_safe`。
+- `crates/glint-core/src/runtime.rs`: `adapter_panic_does_not_kill_worker_for_next_job`, `worker_spawn_failure_never_leaves_jobs_queued`, `worker_death_drains_queue_and_subsequent_jobs_fail_fast`。
 - `crates/glint-mitsume/src/lib.rs`: `missing_library_returns_unavailable_and_no_panic`, `missing_model_directory_returns_unavailable`。
 - `crates/glint-core/src/session.rs`: `unavailable_backend_falls_back_within_poll`, `session_runs_conversion_on_worker_and_never_auto_commits`。
 - `crates/glint-core/src/engine.rs`: `failure_and_expiry_fall_back_to_kana_and_raw`, `expired_result_discarded_and_fallback_applied`, `alternate_n_reading_remains_selectable`。
@@ -232,7 +240,7 @@ Fcitx5 のキー処理とタイマー処理は、ネイティブ推論・モデ�
 
 以下は現時点で実装していないか、自動テストで確認できていない項目です。制約として扱い、必要になったら実装または検証を追加します。
 
-- **ネイティブ推論の強制中断**: 実行中の `libmitsume_ggml` の関数を期限切れで中断する仕組みはない。UI 側は `tick()` でフォールバックを表示し、ワーカーは次のリクエストや結果適用の前に有効性を確認する。ネイティブ関数が戻らない場合、ワーカーは占有されたままで、アドオン停止時の `Drop` / `shutdown()` の join を待つ可能性がある。
+- **ネイティブ推論の強制中断**: 実行中の `libmitsume_ggml` の関数を期限切れで中断する仕組みはない。UI 側は `tick()` でフォールバックを表示し、ワーカーは次のリクエストや結果適用の前に有効性を確認する。`Session` / `ConversionRuntime` の Drop は非ブロッキングなので UI 終了時に推論完了を待たないが、ネイティブ関数が永久に戻らない場合は作業スレッドとモデルが占有されたまま残り、明示的な `shutdown()` はその完了を待つ。プロセスの強制終了以外で回復する経路は未実装。
 - **グローバルな資源上限**: 結果チャネルの未受信結果、`ReplaceAdapter` コマンド、複数の `GlintSession` をまたぐ共有モデルの待機者数には、プロセス全体の専用上限がない。多セッション・高負荷時の上限は未検証。
 - **コールドスタートの同期読み込み**: Fcitx 起動時は辞書パックを背景ロードするが、初回の `GlintSession` 作成では設定・ユーザー辞書・state・履歴の open・（存在すれば）誤補正モデルの読み込みなど同期処理がある。大きなファイルや破損ファイルでの初回キー遅延は測定していない。単独の `glint_session_new` では辞書パックの読み込みが同期になる経路もある。
 - **実行時ネットワークの強制検証**: ソースと依存にネットワーク API がないことを確認しているが、インストール済みアドオンの実行時ソケットを隔離環境で監視するテストや、禁止 API の静的走査は未整備。ループバックや同一ユーザー権限の別プロセスに対する sandbox は持たない。
