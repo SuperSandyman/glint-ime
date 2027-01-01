@@ -5,10 +5,20 @@ use glint_history::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
-static WRITERS: Mutex<Vec<(PathBuf, Weak<AsyncHistory>)>> = Mutex::new(Vec::new());
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// Keep one shared writer alive per history file. Retaining a strong reference
+// lets the last session drop without joining/flushing on the event-loop
+// thread, and guarantees the next session reuses the same writer instead of
+// racing another writer on the same history.jsonl.
+static WRITERS: Mutex<Vec<(PathBuf, Arc<AsyncHistory>)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -63,12 +73,11 @@ impl History {
         if self.writer.is_some() {
             return;
         }
-        let mut writers = WRITERS.lock().unwrap();
-        writers.retain(|(_, w)| w.strong_count() > 0);
+        let mut writers = lock_unpoisoned(&WRITERS);
         if let Some(w) = writers
             .iter()
             .find(|(p, _)| p == path)
-            .and_then(|(_, w)| w.upgrade())
+            .map(|(_, w)| Arc::clone(w))
         {
             self.writer = Some(w);
             return;
@@ -86,7 +95,7 @@ impl History {
                     }
                 }
                 let w = Arc::new(AsyncHistory::spawn(Arc::new(store), 128));
-                writers.push((path.clone(), Arc::downgrade(&w)));
+                writers.push((path.clone(), Arc::clone(&w)));
                 self.writer = Some(w);
             }
             Err(_) => {
@@ -272,6 +281,40 @@ mod tests {
         assert!(h.record("きょう", "今日", 5, false));
         h.save().unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn last_session_drop_is_non_blocking_and_records_survive_without_duplicate_writer() {
+        let dir = temp_dir("drop");
+        let path = dir.join("history.jsonl");
+        let mut h = History::load(Some(path.clone()), true, 1000);
+        for i in 0..64u64 {
+            assert!(h.record(&format!("よみ{i}"), &format!("表記{i}"), 100 + i, false));
+        }
+        let started = std::time::Instant::now();
+        drop(h);
+        let drop_elapsed = started.elapsed();
+        assert!(
+            drop_elapsed < std::time::Duration::from_millis(100),
+            "last session drop blocked for {drop_elapsed:?}"
+        );
+
+        // The shared writer is reused, drained explicitly by save(), and no
+        // second writer is created for the same path.
+        let c = History::load(Some(path.clone()), true, 1000);
+        let writer_count = lock_unpoisoned(&WRITERS)
+            .iter()
+            .filter(|(p, _)| p == &path)
+            .count();
+        assert_eq!(writer_count, 1, "same history file must keep one writer");
+        c.save().unwrap();
+        assert_eq!(c.entries().len(), 64);
+        assert!(c.score("よみ7", "表記7", 1000, false) > 0.0);
+        drop(c);
+
+        let reopened = History::load(Some(path), true, 1000);
+        reopened.save().unwrap();
+        assert_eq!(reopened.entries().len(), 64);
     }
 
     #[test]

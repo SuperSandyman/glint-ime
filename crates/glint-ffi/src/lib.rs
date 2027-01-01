@@ -6,6 +6,14 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+/// Acquire a mutex even if a previous panic poisoned it. Poisoning must never
+/// permanently disable an IME process; state invariants are recovered inside
+/// the guarded critical sections instead.
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 use glint_core::config::{default_config_path, parse_switch_key, Config};
 mod integrated;
@@ -1300,10 +1308,13 @@ fn palette_for(id: &str) -> glint_theme::ResolvedPalette {
 /// The renderer supplies cached settings, so animation frames do no disk I/O.
 #[no_mangle]
 pub extern "C" fn glint_glow_alpha(elapsed: u64, duration: u16, intensity: f64) -> f64 {
-    use glint_theme::{GlowParams, GlowSpec, Color};
-    let spec = GlowSpec { duration_ms: duration, intensity: intensity as f32, enabled: true };
-    let glow = GlowParams::new(&spec, false, Color::rgb(0,0,0));
-    if glow.can_animate(false) { glow.alpha_at(elapsed) as f64 } else { 0.0 }
+    catch_unwind(AssertUnwindSafe(|| {
+        use glint_theme::{GlowParams, GlowSpec, Color};
+        let spec = GlowSpec { duration_ms: duration, intensity: intensity as f32, enabled: true };
+        let glow = GlowParams::new(&spec, false, Color::rgb(0,0,0));
+        if glow.can_animate(false) { glow.alpha_at(elapsed) as f64 } else { 0.0 }
+    }))
+    .unwrap_or(0.0)
 }
 
 struct GlowSettings {
@@ -1745,7 +1756,7 @@ mod tests {
 
     #[test]
     fn theme_resolve_and_export_deterministic() {
-        let _guard = THEME_ENV_LOCK.lock().unwrap();
+        let _guard = lock_unpoisoned(&THEME_ENV_LOCK);
         let resolved = take_string(glint_theme_resolve(CString::new("auto").unwrap().as_ptr())).unwrap();
         assert!(resolved == "breeze-light" || resolved == "breeze-dark");
         let dir = temp_dir("theme");
@@ -2102,7 +2113,7 @@ mod tests {
 
     #[test]
     fn theme_glow_and_theme_switch_does_not_change_input() {
-        let _guard = THEME_ENV_LOCK.lock().unwrap();
+        let _guard = lock_unpoisoned(&THEME_ENV_LOCK);
         let light = as_c("breeze-light");
         let dark = as_c("breeze-dark");
         for role in ["background", "foreground", "accent", "highlight", "border"] {

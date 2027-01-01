@@ -28,6 +28,14 @@ extern "C" {
 
 typedef struct GlintSession GlintSession;
 typedef struct GlintDictionary GlintDictionary;
+
+/*
+ * Process-wide dictionary pack cache. Preload may start a cancelable
+ * background loader that is superseded by newer state generations and keeps at
+ * most one loader executing at a time. Free is panic-safe and never waits for
+ * loader completion; shutdown cancels and joins outstanding loaders (call on
+ * addon unload), after which a later preload/reload is safe.
+ */
 GlintDictionary *glint_dictionary_preload(void);
 void glint_dictionary_free(GlintDictionary *dictionary);
 void glint_dictionary_shutdown(void);
