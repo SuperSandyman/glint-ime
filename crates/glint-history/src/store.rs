@@ -17,6 +17,13 @@ use std::sync::mpsc::{self, sync_channel, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+/// Lock without turning a prior panic into a permanent failure. A poisoned
+/// mutex only means some thread panicked while holding it; callers still
+/// recover the state and continue serving the remaining records.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Entries with a score below this are removed by periodic `maintenance`.
 pub const MIN_RETAINED_SCORE: f64 = 1e-6;
 /// Hard guard for reading an unexpectedly huge history file on open.
@@ -126,45 +133,38 @@ impl HistoryStore {
         &self.file
     }
 
-    fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>, HistoryError> {
-        self.inner
-            .lock()
-            .map_err(|_| HistoryError::Internal("history store mutex poisoned".to_string()))
+    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+        lock_unpoisoned(&self.inner)
     }
 
-    fn writer_guard(&self) -> Result<MutexGuard<'_, ()>, HistoryError> {
-        self.writer.lock().map_err(|_| HistoryError::Internal("history writer poisoned".into()))
+    fn writer_guard(&self) -> MutexGuard<'_, ()> {
+        lock_unpoisoned(&self.writer)
     }
 
     pub fn set_capacity(&self, max: usize) -> Result<(), HistoryError> {
-        self.lock_inner()?.config.max_entries = max.max(1);
+        self.lock_inner().config.max_entries = max.max(1);
         Ok(())
     }
 
     /// Current configuration snapshot.
     pub fn config(&self) -> HistoryConfig {
-        self.lock_inner()
-            .map(|guard| guard.config.clone())
-            .unwrap_or_else(|_| HistoryConfig::default())
+        self.lock_inner().config.clone()
     }
 
     /// Whether learning is enabled.
     pub fn enabled(&self) -> bool {
-        self.lock_inner()
-            .map(|guard| guard.config.enabled)
-            .unwrap_or(false)
+        self.lock_inner().config.enabled
     }
 
     /// Toggle learning on/off at runtime (does not rewrite persisted entries).
     pub fn set_enabled(&self, enabled: bool) -> Result<(), HistoryError> {
-        let mut guard = self.lock_inner()?;
-        guard.config.enabled = enabled;
+        self.lock_inner().config.enabled = enabled;
         Ok(())
     }
 
     /// Number of stored entries.
     pub fn len(&self) -> usize {
-        self.lock_inner().map(|g| g.entries.len()).unwrap_or(0)
+        self.lock_inner().entries.len()
     }
 
     /// True if no entries are stored.
@@ -174,44 +174,37 @@ impl HistoryStore {
 
     /// Number of successful atomic persistence writes since open.
     pub fn write_count(&self) -> u64 {
-        self.lock_inner().map(|g| g.write_count).unwrap_or(0)
+        self.lock_inner().write_count
     }
 
     /// Bytes written by the latest successful persistence write.
     pub fn last_write_bytes(&self) -> u64 {
-        self.lock_inner().map(|g| g.last_write_bytes).unwrap_or(0)
+        self.lock_inner().last_write_bytes
     }
 
     /// Snapshot of stored entries in deterministic `(reading, surface)` order.
     pub fn entries(&self) -> Vec<HistoryEntry> {
-        self.lock_inner()
-            .map(|g| g.entries.values().cloned().collect())
-            .unwrap_or_default()
+        self.lock_inner().entries.values().cloned().collect()
     }
 
     /// Snapshot of accumulated warnings.
     pub fn warnings(&self) -> Vec<HistoryWarning> {
-        self.lock_inner()
-            .map(|g| g.warnings.clone())
-            .unwrap_or_default()
+        self.lock_inner().warnings.clone()
     }
 
     /// Return and clear accumulated warnings.
     pub fn drain_warnings(&self) -> Vec<HistoryWarning> {
-        self.lock_inner()
-            .map(|mut g| std::mem::take(&mut g.warnings))
-            .unwrap_or_default()
+        let mut guard = self.lock_inner();
+        std::mem::take(&mut guard.warnings)
     }
 
     pub(crate) fn push_warning(&self, warning: HistoryWarning) {
-        if let Ok(mut guard) = self.lock_inner() {
-            guard.warnings.push(warning);
-        }
+        self.lock_inner().warnings.push(warning);
     }
 
     /// Precondition check shared with the async writer.
     pub(crate) fn precheck_skip(&self, kind: CommitKind, sensitive: bool) -> Result<Option<SkipReason>, HistoryError> {
-        let guard = self.lock_inner()?;
+        let guard = self.lock_inner();
         Ok(skip_reason(&guard, kind, sensitive))
     }
 
@@ -232,8 +225,8 @@ impl HistoryStore {
         validate_field("reading", reading)?;
         validate_field("surface", surface)?;
 
-        let _writer = self.writer_guard()?;
-        let guard = self.lock_inner()?;
+        let _writer = self.writer_guard();
+        let guard = self.lock_inner();
         if let Some(reason) = skip_reason(&guard, kind, sensitive) {
             return Ok(RecordOutcome::Skipped(reason));
         }
@@ -275,7 +268,7 @@ impl HistoryStore {
         let bytes = serialize_entries(&next_entries)?;
         let needed = bytes.len() as u64;
         if needed > max_file_bytes {
-            self.lock_inner()?.warnings.push(HistoryWarning::StorageLimitExceeded {
+            self.lock_inner().warnings.push(HistoryWarning::StorageLimitExceeded {
                 needed_bytes: needed,
                 limit_bytes: max_file_bytes,
             });
@@ -289,7 +282,7 @@ impl HistoryStore {
             let _plock = ProcessLock::acquire(&self.lock_path)?;
             atomic_write(&self.file, &bytes)?;
         }
-        let mut guard = self.lock_inner()?;
+        let mut guard = self.lock_inner();
         guard.entries = next_entries;
         guard.write_count = guard.write_count.saturating_add(1);
         guard.last_write_bytes = needed;
@@ -343,9 +336,7 @@ impl HistoryStore {
         if sensitive {
             return 0.0;
         }
-        let Ok(guard) = self.lock_inner() else {
-            return 0.0;
-        };
+        let guard = self.lock_inner();
         if !guard.config.enabled {
             return 0.0;
         }
@@ -363,9 +354,7 @@ impl HistoryStore {
         if sensitive {
             return Vec::new();
         }
-        let Ok(guard) = self.lock_inner() else {
-            return Vec::new();
-        };
+        let guard = self.lock_inner();
         if !guard.config.enabled {
             return Vec::new();
         }
@@ -395,8 +384,8 @@ impl HistoryStore {
     /// Clear all entries and atomically persist an empty history file.
     /// Works even when learning is disabled.
     pub fn reset(&self) -> Result<(), HistoryError> {
-        let _writer = self.writer_guard()?;
-        let mut guard = self.lock_inner()?;
+        let _writer = self.writer_guard();
+        let mut guard = self.lock_inner();
         {
             let _plock = ProcessLock::acquire(&self.lock_path)?;
             atomic_write(&self.file, &[])?;
@@ -411,8 +400,8 @@ impl HistoryStore {
     /// decayed score is below `min_score`. Returns the number of pruned
     /// entries. Skipped while learning is disabled.
     pub fn prune(&self, now_ms: u64, min_score: f64) -> Result<usize, HistoryError> {
-        let _writer = self.writer_guard()?;
-        let mut guard = self.lock_inner()?;
+        let _writer = self.writer_guard();
+        let mut guard = self.lock_inner();
         if !guard.config.enabled {
             return Ok(0);
         }
@@ -658,12 +647,62 @@ impl AsyncHistory {
 
 impl Drop for AsyncHistory {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let (reply_tx, _reply_rx) = mpsc::channel();
-            let _ = tx.send(AsyncCommand::Shutdown(reply_tx));
-        }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        // Never block the event-loop thread with fsync or join. Dropping the
+        // sender closes the channel; the worker keeps draining already queued
+        // records in FIFO order and then exits on Disconnected. Its JoinHandle
+        // is intentionally detached unless the caller used `shutdown()`.
+        self.tx.take();
+        self.handle.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "glint-history-store-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn poisoned_inner_and_writer_locks_are_recovered() {
+        let dir = test_dir("poison");
+        let (store, _) = HistoryStore::open(HistoryConfig::with_dir(&dir)).unwrap();
+        store
+            .record_explicit_selection("あ", "亜", false, 10)
+            .unwrap();
+        let shared = Arc::new(store);
+        let inner_store = Arc::clone(&shared);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = lock_unpoisoned(&inner_store.inner);
+            panic!("poison inner");
+        }));
+        let writer_store = Arc::clone(&shared);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = lock_unpoisoned(&writer_store.writer);
+            panic!("poison writer");
+        }));
+        assert!(shared.inner.is_poisoned());
+        assert!(shared.writer.is_poisoned());
+
+        // Operations still work after poisoning rather than failing forever.
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared.score("あ", "亜", 10), 1.0);
+        shared.set_enabled(true).unwrap();
+        shared
+            .record_explicit_selection("い", "伊", false, 20)
+            .unwrap();
+        assert_eq!(shared.len(), 2);
+        shared.reset().unwrap();
+        assert_eq!(shared.len(), 0);
+        drop(shared);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
