@@ -27,6 +27,9 @@ extern "C" {
 #define GLINT_ABI_VERSION 1
 
 typedef struct GlintSession GlintSession;
+typedef struct GlintDictionary GlintDictionary;
+GlintDictionary *glint_dictionary_preload(void);
+void glint_dictionary_free(GlintDictionary *dictionary);
 
 /* Generic status codes (negative values are also used by key/cancel). */
 #define GLINT_OK 0
@@ -169,6 +172,8 @@ char *glint_session_preedit(const GlintSession *session);
  * string for glint_session_take_commit(); returns GLINT_OK or error. Explicit
  * user action only; never called automatically by conversion. */
 int glint_session_commit_selected(GlintSession *session);
+/* Flush on reset or IM change without recording an explicit selection. */
+int glint_session_commit_implicit(GlintSession *session);
 /* Take and clear the pending committed string; NULL if none. */
 char *glint_session_take_commit(GlintSession *session);
 
@@ -193,7 +198,7 @@ char *glint_theme_resolve(const char *theme_id);
 char *glint_theme_export_fcitx5(const char *theme_id, const char *target_dir);
 
 /* Palette lookups for the standard UI fallback: role is one of "background",
- * "foreground", "accent", "highlight", "border". Returned string is an
+ * "foreground", "accent", "highlight", "border", "selection", "selection_text". Returned string is an
  * allocated #rrggbb value, or NULL for an unknown role. */
 char *glint_theme_color(const char *theme_id, const char *role);
 
@@ -204,6 +209,7 @@ char *glint_theme_color(const char *theme_id, const char *role);
 int glint_theme_glow_enabled(const char *theme_id);
 int glint_theme_glow_duration_ms(const char *theme_id);
 double glint_theme_glow_intensity(const char *theme_id);
+double glint_glow_alpha(uint64_t elapsed, uint16_t duration, double intensity);
 int glint_theme_motion_reduced(void);
 int glint_theme_can_animate(int motion_reduced, const char *theme_id);
 

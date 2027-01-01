@@ -78,6 +78,9 @@ dependencies = [
 [[package]]
 name = "glint-core"
 version = "0.1.1"
+dependencies = [
+ "glint-history",
+]
 
 [[package]]
 name = "glint-dict"
@@ -96,6 +99,8 @@ dependencies = [
  "glint-core",
  "glint-dict",
  "glint-mitsume",
+ "glint-theme",
+ "glint-typo",
 ]
 
 [[package]]

@@ -16,7 +16,9 @@ Glint は次の入力時に変更を検出します（確認間隔は 500 ms）�
 - **ユーザー辞書** で行を追加し、読みと単語を入力します。既存のセルはダブルクリックで編集できます。
   読み全体が一致した登録語がモデルの候補より先に表示されます。ファイルは
   `$XDG_DATA_HOME/glint-ime/dict/user.tsv`（既定は `~/.local/share/glint-ime/dict/user.tsv`）です。
-  辞書パックの管理は`cargo build -p glint-dict` でビルドした `target/debug/glint-dict` を使います。
+  同梱の `glint-dict state -` で有効なパックを確認できます。
+  `glint-dict enable - PACK_ID VERSION` で導入済みパックを有効にすると、
+  読み込みと検証が終わったパックから候補に加わります。
 
 ## 1. 設定ファイルの場所
 
@@ -81,17 +83,20 @@ Core が辞書候補＋かな＋原文（literal）フォールバックを提�
 | `auto` | `0.905` | 高信頼 (PreferTopCandidate) 閾値。**自動確定はしない** |
 | `show` | `0.40` | 中信頼 (PresentSuggestions) 閾値。低信頼は原文維持 |
 
-現行のアドオンでは末尾の `x` に対する簡易補正を使用します。
+データディレクトリ（既定は `~/.local/share/glint-ime`）の `typo/` に
+`dictionary-40k-ja.json` と `model-b-lightgbm.txt` を配置し、Fcitx5 を再起動します。
+英字3〜32文字のローマ字から補正候補を計算し、閾値を満たす最上位の読みを変換します。
+ファイルがない場合やモデル検証に失敗した場合は補正を無効にします。
 
 ### `[history]`
 
 | キー | 既定 | 説明 |
 |---|---|---|
 | `enabled` | `true` | `false` で記録・参照を停止（学習 OFF） |
-| `max_entries` | `1000` | 1–100000。超過分は古い順に削除 |
+| `max_entries` | `1000` | 1–100000。超過分は学習スコアに基づいて削除 |
 
 - 保存先: `$XDG_DATA_HOME/glint-ime/history/history.jsonl`（ローカル限定）。
-- 明示的な確定操作時のみ記録。自動確定・自動採用は存在しません。
+- 明示的に確定した変換候補を非同期で記録し、同じ読みの候補を頻度と新しさで並べ替えます。ユーザー辞書の登録語が最優先です。
 - 保護入力 (`glint_session_set_protected` / パスワード欄) では記録も読み出しも行いません。
 - 一時ファイル + `fsync` + `rename` の原子的保存。
 - 破損ファイルは `history.jsonl.corrupt*` へ退避して安全に空から再初期化します。
@@ -102,7 +107,9 @@ Core が辞書候補＋かな＋原文（literal）フォールバックを提�
 |---|---|---|
 | `id` | `"auto"` | `auto` で `GLINT_THEME_BASE` / `KDE_COLOR_SCHEME` / `COLORSCHEME` / `GTK_THEME` の dark 判定、不能時 `breeze-light`。明示 id は検証後そのまま |
 
-アドオンは標準 classicui パネルを使用し、FFI の
+X11 で画面上のカーソル位置とインライン入力を利用できる場合、Glint が独自に候補を描画します。
+選択時の光は設定した時間で滑らかに弱まります。Wayland やクライアント側で候補を表示する環境では
+Fcitx5 の標準表示を使い、アニメーションは行いません。FFI の
 `glint_theme_resolve` / `glint_theme_export_fcitx5` が決定的な `theme.conf` を
 書き出します。テーマは入力状態・候補順位・キー処理を変更しません。
 

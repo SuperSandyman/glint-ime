@@ -16,6 +16,9 @@ if ! command -v cc >/dev/null; then
   exit 2
 fi
 
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/glint-check.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+export XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config"
 source scripts/asset-env.sh
 has_mitsume=0
 if [[ -n ${GLINT_MITSUME_LIB:-} && -f ${GLINT_MITSUME_LIB:-} && -n ${GLINT_MITSUME_MODEL:-} && -d ${GLINT_MITSUME_MODEL:-} ]]; then
@@ -53,11 +56,15 @@ echo "== CLI smoke: version / romaji / pending consonant =="
 "$glint" romaji 'https://example.invalid/abc' | grep -q 'literal=true'
 
 echo "== CLI smoke: explicit fallback path =="
-fallback_out=$("$glint" convert --raw kyou --lib /nonexistent/libmitsume_ggml.so --model /nonexistent/model --deadline-ms 2000)
+root="$tmp/fixtures/glint-ime/dict"
+printf 'きょう\t1\t1\t100\t今日\n' >"$tmp/sample.tsv"
+target/debug/glint-dict import-mozc "$root" "$tmp/sample.tsv" fixture 1 CC0 synthetic
+target/debug/glint-dict enable "$root" fixture 1
+fallback_out=$(XDG_DATA_HOME="$tmp/fixtures" "$glint" convert --raw kyou --lib /nonexistent/libmitsume_ggml.so --model /nonexistent/model --deadline-ms 2000)
 echo "$fallback_out"
 grep -q 'source=fallback-kana' <<<"$fallback_out"
 grep -q 'source=fallback-literal' <<<"$fallback_out"
-grep -q 'source=dictionary' <<<"$fallback_out"
+grep -q 'surface=今日 reading=きょう source=dictionary' <<<"$fallback_out"
 
 if (( has_mitsume )); then
   echo "== CLI smoke: real Mitsume conversion =="
@@ -89,8 +96,6 @@ grep -q 'FFI_SELFTEST=PASS' <<<"$ffi_fallback_out"
 grep -q 'source=fallback-kana' <<<"$ffi_fallback_out"
 
 echo "== CLI smoke: theme resolve/export deterministic =="
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/glint-check.XXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT
 "$glint" theme resolve auto | grep -q '^theme=breeze-'
 "$glint" theme export breeze-dark "$tmp/theme-a" | grep -q 'exported='
 "$glint" theme export breeze-dark "$tmp/theme-b" | grep -q 'exported='

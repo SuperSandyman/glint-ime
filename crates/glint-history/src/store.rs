@@ -40,6 +40,7 @@ pub struct HistoryStore {
     dir: PathBuf,
     file: PathBuf,
     lock_path: PathBuf,
+    writer: Mutex<()>,
     inner: Mutex<Inner>,
 }
 
@@ -103,6 +104,7 @@ impl HistoryStore {
             dir,
             file,
             lock_path,
+            writer: Mutex::new(()),
             inner: Mutex::new(Inner {
                 config,
                 entries,
@@ -128,6 +130,15 @@ impl HistoryStore {
         self.inner
             .lock()
             .map_err(|_| HistoryError::Internal("history store mutex poisoned".to_string()))
+    }
+
+    fn writer_guard(&self) -> Result<MutexGuard<'_, ()>, HistoryError> {
+        self.writer.lock().map_err(|_| HistoryError::Internal("history writer poisoned".into()))
+    }
+
+    pub fn set_capacity(&self, max: usize) -> Result<(), HistoryError> {
+        self.lock_inner()?.config.max_entries = max.max(1);
+        Ok(())
     }
 
     /// Current configuration snapshot.
@@ -221,7 +232,8 @@ impl HistoryStore {
         validate_field("reading", reading)?;
         validate_field("surface", surface)?;
 
-        let mut guard = self.lock_inner()?;
+        let _writer = self.writer_guard()?;
+        let guard = self.lock_inner()?;
         if let Some(reason) = skip_reason(&guard, kind, sensitive) {
             return Ok(RecordOutcome::Skipped(reason));
         }
@@ -231,6 +243,7 @@ impl HistoryStore {
         let max_file_bytes = guard.config.max_file_bytes;
 
         let mut next_entries = guard.entries.clone();
+        drop(guard); // Scoring and enqueue must not wait for serialization or fsync.
         let key = (reading.to_string(), surface.to_string());
         let count;
         {
@@ -262,7 +275,7 @@ impl HistoryStore {
         let bytes = serialize_entries(&next_entries)?;
         let needed = bytes.len() as u64;
         if needed > max_file_bytes {
-            guard.warnings.push(HistoryWarning::StorageLimitExceeded {
+            self.lock_inner()?.warnings.push(HistoryWarning::StorageLimitExceeded {
                 needed_bytes: needed,
                 limit_bytes: max_file_bytes,
             });
@@ -276,6 +289,7 @@ impl HistoryStore {
             let _plock = ProcessLock::acquire(&self.lock_path)?;
             atomic_write(&self.file, &bytes)?;
         }
+        let mut guard = self.lock_inner()?;
         guard.entries = next_entries;
         guard.write_count = guard.write_count.saturating_add(1);
         guard.last_write_bytes = needed;
@@ -381,6 +395,7 @@ impl HistoryStore {
     /// Clear all entries and atomically persist an empty history file.
     /// Works even when learning is disabled.
     pub fn reset(&self) -> Result<(), HistoryError> {
+        let _writer = self.writer_guard()?;
         let mut guard = self.lock_inner()?;
         {
             let _plock = ProcessLock::acquire(&self.lock_path)?;
@@ -396,6 +411,7 @@ impl HistoryStore {
     /// decayed score is below `min_score`. Returns the number of pruned
     /// entries. Skipped while learning is disabled.
     pub fn prune(&self, now_ms: u64, min_score: f64) -> Result<usize, HistoryError> {
+        let _writer = self.writer_guard()?;
         let mut guard = self.lock_inner()?;
         if !guard.config.enabled {
             return Ok(0);

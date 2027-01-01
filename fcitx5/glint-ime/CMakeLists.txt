@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 project(glint-ime LANGUAGES CXX)
 
 find_package(Fcitx5Core 5.1.23 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PANEL REQUIRED IMPORTED_TARGET pangocairo cairo-xcb xcb)
 
 set(GLINT_FFI_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../crates/glint-ffi/include")
 if(NOT GLINT_FFI_LIB)
@@ -11,7 +13,7 @@ endif()
 add_library(glint-ime MODULE glint.cpp)
 target_compile_features(glint-ime PRIVATE cxx_std_20)
 target_include_directories(glint-ime PRIVATE "${GLINT_FFI_INCLUDE_DIR}")
-target_link_libraries(glint-ime PRIVATE Fcitx5::Core "${GLINT_FFI_LIB}")
+target_link_libraries(glint-ime PRIVATE Fcitx5::Core PkgConfig::PANEL "${GLINT_FFI_LIB}")
 get_filename_component(GLINT_FFI_DIR "${GLINT_FFI_LIB}" DIRECTORY)
 set_target_properties(glint-ime PROPERTIES
   PREFIX ""

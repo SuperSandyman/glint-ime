@@ -30,7 +30,7 @@
     in {
       devShells.${system} = {
         default = makeShell [ ];
-        fcitx5 = makeShell [ fcitx5Dev pkgs.dbus pkgs.qt6.qtbase ];
+        fcitx5 = makeShell [ fcitx5Dev pkgs.dbus pkgs.qt6.qtbase pkgs.libxcb pkgs.cairo pkgs.pango pkgs.rustfmt ];
       };
     };
 }

@@ -49,6 +49,7 @@ remove_path() {
   fi
 }
 remove_path "$prefix/bin/glint"
+remove_path "$prefix/bin/glint-dict"
 remove_path "$prefix/bin/glint-settings"
 remove_path "$prefix/share/applications/glint-settings.desktop"
 remove_path "$prefix/lib/fcitx5/glint-ime.so"

@@ -29,6 +29,7 @@ pub struct AdapterOutcome {
 
 #[derive(Clone, Debug)]
 pub struct ConversionResult {
+    pub correction: Option<crate::typo::TypoResult>,
     pub generation: u64,
     pub outcomes: Vec<AdapterOutcome>,
     pub elapsed_ms: f64,
@@ -207,8 +208,16 @@ fn worker_loop(
             Some(WorkerCommand::ReplaceAdapter(next)) => {
                 adapter = next;
             }
-            Some(WorkerCommand::Job(job, live)) => {
+            Some(WorkerCommand::Job(mut job, live)) => {
                 let started = Instant::now();
+                let correction = if job.requests.len() == 1 {
+                    catch_unwind(AssertUnwindSafe(|| adapter.correct(&job.requests[0]))).ok().flatten()
+                } else { None };
+                if let Some(top) = correction.as_ref().and_then(|r| r.suggestions.first()) {
+                    job.requests.push(ConversionRequest {
+                        reading: top.reading.clone(), ..job.requests[0].clone()
+                    });
+                }
                 let mut outcomes = Vec::with_capacity(job.requests.len());
                 for request in &job.requests {
                     if started.elapsed().as_millis() as u64 > job.budget_ms {
@@ -233,6 +242,7 @@ fn worker_loop(
                     });
                 }
                 let result = ConversionResult {
+                    correction,
                     generation: job.generation,
                     outcomes,
                     elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,

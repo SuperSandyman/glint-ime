@@ -66,7 +66,20 @@ pub(crate) fn parse_entries(bytes: &[u8]) -> Result<BTreeMap<EntryKey, HistoryEn
             continue;
         }
         let line_no = idx + 1;
-        let rec: PersistedEntry = serde_json::from_str(line)
+        // v0.1.1 stored one row per commit, with Unix seconds.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Legacy { reading: String, surface: String, timestamp: u64 }
+        let rec: PersistedEntry = serde_json::from_str(line).or_else(|_| {
+            serde_json::from_str::<Legacy>(line).map(|old| {
+                let ms = old.timestamp.saturating_mul(1000);
+                PersistedEntry {
+                    v: HISTORY_SCHEMA_VERSION, reading: old.reading, surface: old.surface,
+                    count: 1, correction_count: 0, first_ms: ms, last_ms: ms,
+                    last_correction_ms: None,
+                }
+            })
+        })
             .map_err(|e| format!("line {line_no}: invalid JSON record: {e}"))?;
         if rec.v != HISTORY_SCHEMA_VERSION {
             return Err(format!(

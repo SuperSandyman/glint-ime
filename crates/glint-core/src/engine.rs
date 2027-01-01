@@ -600,13 +600,20 @@ impl Engine {
                 EVENT_CANDIDATES | EVENT_FALLBACK | EVENT_STALE_DISCARDED
             }
             Ok(_) => {
-                let Some(meta) = meta else {
+                let Some(mut meta) = meta else {
                     self.scheduler.finish(generation);
                     return EVENT_STALE_DISCARDED;
                 };
                 if generation != self.scheduler.generation() || !self.converting {
                     self.scheduler.finish(generation);
                     return EVENT_STALE_DISCARDED;
+                }
+                if let Some(typo) = &result.correction {
+                    if let Some(top) = typo.suggestions.first() {
+                        meta.typo = typo.clone();
+                        meta.corrected_requested = true;
+                        meta.dict_corrected = self.dictionary.lookup(&top.reading);
+                    }
                 }
                 let (candidates, fallback_used, reason) =
                     self.assemble_candidates(&meta, &result);
@@ -666,7 +673,8 @@ impl Engine {
             .first()
             .map(|s| s.confidence);
         let mut corrected_list: Vec<Candidate> = Vec::new();
-        for cand in corr_ok {
+        for mut cand in corr_ok {
+            cand.typo_confidence = typo_conf;
             push_unique(&mut corrected_list, cand);
         }
         for entry in &meta.dict_corrected {
@@ -714,6 +722,14 @@ impl Engine {
                 push_unique(&mut ordered, candidate.clone());
             }
         }
+        let user_count = ordered.len();
+        // Reserve one slot for the best pack surface absent from the model.
+        if let Some((_, best)) = meta.dict_original.iter().zip(&orig_dict).find(|(entry, word)| {
+            entry.source == "pack" && !orig_ok.iter().any(|c| c.surface == word.surface)
+                && !ordered.iter().any(|c| c.surface == word.surface)
+        }) {
+            orig_ok.insert(orig_ok.len().min(1), best.clone());
+        }
         match meta.typo.decision {
             TypoDecision::KeepOriginal => {
                 for c in orig_ok {
@@ -760,6 +776,7 @@ impl Engine {
             }
         }
         append_fallback(&mut ordered, &meta.raw, &meta.original_reading);
+        self.rank_history(&mut ordered[user_count..], &meta.original_reading);
         ordered.truncate(self.config.max_candidates);
         if ordered.is_empty() {
             append_fallback(&mut ordered, &meta.raw, &meta.original_reading);
@@ -776,6 +793,14 @@ impl Engine {
             String::new()
         };
         (ordered, fallback_used, reason)
+    }
+
+    fn rank_history(&self, candidates: &mut [Candidate], reading: &str) {
+        if self.protected || !self.history.is_enabled() { return; }
+        let now = History::now_secs();
+        candidates.sort_by_cached_key(|c| {
+            std::cmp::Reverse(self.history.score(reading, &c.surface, now, false).to_bits())
+        });
     }
 
     fn fallback_candidates(
@@ -799,6 +824,8 @@ impl Engine {
             );
         }
         append_fallback(&mut out, raw, original_reading);
+        let users = dict.iter().take_while(|e| e.source == "user").count().min(out.len());
+        self.rank_history(&mut out[users..], original_reading);
         out.truncate(self.config.max_candidates);
         out
     }
@@ -851,18 +878,21 @@ impl Engine {
     }
 
     pub fn commit_selected(&mut self) -> Option<String> {
+        self.finish_selection(true)
+    }
+
+    fn finish_selection(&mut self, explicit: bool) -> Option<String> {
         if self.mode != Mode::Converting || self.candidates.is_empty() {
             return None;
         }
         let index = self.selected.min(self.candidates.len() - 1);
         let candidate = self.candidates[index].clone();
-        let reading = if candidate.reading.is_empty() {
-            self.reading().to_string()
-        } else {
-            candidate.reading.clone()
-        };
+        let reading = self.reading().to_string();
         let surface = candidate.surface;
-        self.record_history(&reading, &surface);
+        if explicit && crate::romaji::is_kana_reading(&reading) && candidate.source != "fallback-literal" {
+            self.history.record_selection(&reading, &surface, glint_history::now_unix_ms(),
+                self.protected, candidate.typo_confidence.is_some());
+        }
         self.reset_composition();
         self.pending_commit = Some(surface.clone());
         Some(surface)
@@ -870,7 +900,7 @@ impl Engine {
 
     pub fn commit_current(&mut self) -> Option<String> {
         if self.mode == Mode::Converting && !self.candidates.is_empty() {
-            return self.commit_selected();
+            return self.finish_selection(false);
         }
         if self.composer.is_empty() {
             return None;
@@ -880,26 +910,12 @@ impl Engine {
         } else {
             self.composer.preedit().to_string()
         };
-        let reading = if self.composer.is_kana() {
-            self.composer.reading().to_string()
-        } else {
-            self.composer.raw().to_string()
-        };
         if surface.is_empty() {
             return None;
         }
-        self.record_history(&reading, &surface);
         self.reset_composition();
         self.pending_commit = Some(surface.clone());
         Some(surface)
-    }
-
-    fn record_history(&mut self, reading: &str, surface: &str) {
-        if self.protected {
-            return;
-        }
-        let now = History::now_secs();
-        self.history.record(reading, surface, now, self.protected);
     }
 
     pub fn cancel(&mut self, _now_ms: u64) -> bool {
@@ -1068,6 +1084,7 @@ mod tests {
 
     fn ok_result(generation: u64, outcomes: Vec<Result<Vec<Candidate>, ConversionError>>) -> ConversionResult {
         ConversionResult {
+            correction: None,
             generation,
             outcomes: outcomes
                 .into_iter()
@@ -1424,6 +1441,25 @@ mod tests {
         assert!(out.handled);
         assert!(out.job.is_none());
         assert!(engine.candidates().iter().any(|c| c.surface == "https://example.invalid/abc"));
+    }
+
+    #[test]
+    fn selected_surface_is_promoted_before_truncation_unless_disabled() {
+        let mut engine = test_engine(TypoResult::keep("きょう", "mock"));
+        engine.config.max_candidates = 1;
+        engine.history_mut().record("きょう", "今日", History::now_secs(), false);
+        for (enabled, expected) in [(true, "今日"), (false, "京")] {
+            engine.history_mut().set_enabled(enabled);
+            type_text(&mut engine, "kyou");
+            let job = engine.key(KeyInput::Space, 0, 100).job.unwrap();
+            let model = Candidate {
+                reading: "きょう".into(), surface: "京".into(), score: 1.0,
+                source: "mock".into(), typo_confidence: None,
+            };
+            engine.apply_result(ok_result(job.generation, vec![Ok(vec![model])]), 110);
+            assert_eq!(engine.candidates()[0].surface, expected);
+            engine.reset_composition();
+        }
     }
 
     #[test]

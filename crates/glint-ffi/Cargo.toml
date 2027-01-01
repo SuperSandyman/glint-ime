@@ -15,3 +15,5 @@ path = "src/lib.rs"
 glint-core = { path = "../glint-core" }
 glint-mitsume = { path = "../glint-mitsume" }
 glint-dict = { path = "../glint-dict" }
+glint-typo = { path = "../glint-typo" }
+glint-theme = { path = "../glint-theme" }

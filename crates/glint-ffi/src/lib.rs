@@ -7,17 +7,15 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
-use glint_core::config::{default_config_path, default_data_dir, parse_switch_key, Config};
-use glint_core::dictionary::MiniDictionary;
-use glint_core::history::History;
+use glint_core::config::{default_config_path, parse_switch_key, Config};
+mod integrated;
+pub use integrated::build_session;
+use integrated::load_dictionary;
 use glint_core::session::Session;
 use glint_core::types::{
     InputClass, KeyInput, Mode, EVENT_CANDIDATES, EVENT_COMMIT, EVENT_FALLBACK,
     EVENT_STALE_DISCARDED, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER,
 };
-use glint_core::typo::HeuristicTypo;
-use glint_mitsume::{GlintMitsume, ModelSpec};
-
 pub const GLINT_OK: i32 = 0;
 pub const GLINT_ERR_INVALID_ARGUMENT: i32 = 1;
 pub const GLINT_ERR_PANIC: i32 = 2;
@@ -64,41 +62,6 @@ fn catch_ptr<T>(f: impl FnOnce() -> *mut T) -> *mut T {
 
 fn catch_int(f: impl FnOnce() -> i32) -> i32 {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(-GLINT_ERR_PANIC)
-}
-
-fn load_dictionary() -> Box<MiniDictionary> {
-    let root = default_data_dir().join("dict");
-    let (entries, error) = glint_dict::store::load_user(&root, Default::default());
-    if let Some(error) = error {
-        eprintln!("glint-ffi: user dictionary unavailable: {error}");
-    }
-    let user = entries.into_iter().map(|e| glint_core::dictionary::DictionaryEntry {
-        reading: e.reading,
-        surface: e.surface,
-        cost: e.cost.into(),
-        source: "user".into(),
-    }).collect();
-    Box::new(MiniDictionary::new().with_user_entries(user))
-}
-
-fn build_session(config: Config) -> Session {
-    let spec = ModelSpec::resolve_for(
-        &config.model_id,
-        &config.model_lib_path,
-        &config.model_dir,
-        config.model_threads,
-        config.model_lm_quant,
-    );
-    let adapter = Box::new(GlintMitsume::new(spec));
-    let typo = Box::new(HeuristicTypo::new(config.typo_auto, config.typo_show));
-    let dictionary = load_dictionary();
-    let history_path = default_data_dir().join("history").join("history.jsonl");
-    let history = History::load(
-        Some(history_path),
-        config.history_enabled,
-        config.history_max_entries,
-    );
-    Session::new(config, adapter, typo, dictionary, history)
 }
 
 fn load_config_with_warnings(path: Option<&Path>) -> Result<(Config, Vec<String>), i32> {
@@ -401,17 +364,8 @@ pub extern "C" fn glint_session_reload_config(
         wrapper.config_warnings = warnings;
         let raw_len = wrapper.session.raw().chars().count();
         wrapper.edit_cursor = wrapper.edit_cursor.min(raw_len);
-        if model_changed {
-            let spec = ModelSpec::resolve_for(
-                &config.model_id,
-                &config.model_lib_path,
-                &config.model_dir,
-                config.model_threads,
-                config.model_lm_quant,
-            );
-            wrapper
-                .session
-                .replace_adapter(Box::new(GlintMitsume::new(spec)));
+        if model_changed || old.typo_auto != config.typo_auto || old.typo_show != config.typo_show {
+            wrapper.session.replace_adapter(integrated::backend(&config));
         }
         wrapper.config_path = path;
         GLINT_OK
@@ -960,28 +914,29 @@ pub extern "C" fn glint_session_preedit(session: *const GlintSession) -> *mut c_
 
 #[no_mangle]
 pub extern "C" fn glint_session_commit_selected(session: *mut GlintSession) -> i32 {
+    finish_composition(session, true)
+}
+
+#[no_mangle]
+pub extern "C" fn glint_session_commit_implicit(session: *mut GlintSession) -> i32 {
+    finish_composition(session, false)
+}
+
+fn finish_composition(session: *mut GlintSession, explicit: bool) -> i32 {
     catch_int(|| {
-        if session.is_null() {
+        let Some(wrapper) = (unsafe { session.as_mut() }) else {
             return GLINT_ERR_INVALID_ARGUMENT;
-        }
-        let wrapper = unsafe { &mut *session };
-        match wrapper.session.commit_selected() {
-            Some(text) => {
-                wrapper.pending_commit = Some(text);
-                let _ = wrapper.session.take_commit();
-                wrapper.edit_cursor = 0;
-                GLINT_OK
-            }
-            None => match wrapper.session.commit_current() {
-                Some(text) => {
-                    wrapper.pending_commit = Some(text);
-                    let _ = wrapper.session.take_commit();
-                    wrapper.edit_cursor = 0;
-                    GLINT_OK
-                }
-                None => GLINT_ERR_NOT_FOUND,
-            },
-        }
+        };
+        let text = if explicit {
+            wrapper.session.commit_selected().or_else(|| wrapper.session.commit_current())
+        } else {
+            wrapper.session.commit_current()
+        };
+        let Some(text) = text else { return GLINT_ERR_NOT_FOUND };
+        wrapper.pending_commit = Some(text);
+        let _ = wrapper.session.take_commit();
+        wrapper.edit_cursor = 0;
+        GLINT_OK
     })
 }
 
@@ -1314,33 +1269,41 @@ fn sanitize_theme_id(input: Option<&str>) -> String {
     }
 }
 
-struct ThemePalette {
-    background: &'static str,
-    foreground: &'static str,
-    highlight: &'static str,
-    border: &'static str,
-    accent: String,
-}
-
-fn palette_for(resolved: &str) -> ThemePalette {
-    let dark = resolved.to_ascii_lowercase().contains("dark");
-    if dark {
-        ThemePalette {
-            background: "#1b1e23",
-            foreground: "#eff1f5",
-            highlight: "#2a3a4a",
-            border: "#3a3f47",
-            accent: detect_accent_color(),
-        }
+fn palette_for(id: &str) -> glint_theme::ResolvedPalette {
+    use glint_theme::{ThemeManager, ThemeProvider, ThemeSpec, SystemThemeSource};
+    let provider = ThemeProvider::from_data_home(
+        glint_core::config::default_data_dir().parent().unwrap_or(Path::new(".")));
+    let mut manager = ThemeManager::new(provider, SystemThemeSource::from_env());
+    let preset = match id {
+        "glint-sakura" => Some(include_str!("../../../themes/glint-sakura.toml")),
+        "glint-ember" => Some(include_str!("../../../themes/glint-ember.toml")),
+        _ => None,
+    };
+    if let Some(spec) = preset.and_then(|s| ThemeSpec::parse_toml(s).ok()) {
+        manager.select_spec(spec);
     } else {
-        ThemePalette {
-            background: "#eff1f5",
-            foreground: "#232629",
-            highlight: "#d6e4f0",
-            border: "#c0c0c0",
-            accent: detect_accent_color(),
+        manager.select(match id {
+            "breeze-dark" => "glint-breeze-dark",
+            "breeze-light" => "glint-breeze-light",
+            other => other,
+        });
+    }
+    let mut palette = manager.resolve().palette;
+    if id.starts_with("breeze-") {
+        if let Ok(accent) = glint_theme::Color::parse_hex(&detect_accent_color()) {
+            palette.accent = accent;
         }
     }
+    palette
+}
+
+/// The renderer supplies cached settings, so animation frames do no disk I/O.
+#[no_mangle]
+pub extern "C" fn glint_glow_alpha(elapsed: u64, duration: u16, intensity: f64) -> f64 {
+    use glint_theme::{GlowParams, GlowSpec, Color};
+    let spec = GlowSpec { duration_ms: duration, intensity: intensity as f32, enabled: true };
+    let glow = GlowParams::new(&spec, false, Color::rgb(0,0,0));
+    if glow.can_animate(false) { glow.alpha_at(elapsed) as f64 } else { 0.0 }
 }
 
 struct GlowSettings {
@@ -1451,11 +1414,13 @@ pub extern "C" fn glint_theme_color(theme_id: *const c_char, role: *const c_char
         };
         let palette = palette_for(&resolved);
         let value = match role_raw.trim().to_ascii_lowercase().as_str() {
-            "background" => Some(palette.background.to_string()),
-            "foreground" => Some(palette.foreground.to_string()),
-            "accent" => Some(palette.accent),
-            "highlight" => Some(palette.highlight.to_string()),
-            "border" => Some(palette.border.to_string()),
+            "background" => Some(palette.background.to_rgb_hex()),
+            "foreground" => Some(palette.foreground.to_rgb_hex()),
+            "accent" => Some(palette.accent.to_rgb_hex()),
+            "selection" => Some(palette.selection_background.to_rgb_hex()),
+            "selection_text" => Some(palette.selection_foreground.to_rgb_hex()),
+            "highlight" => Some(palette.highlight.to_rgb_hex()),
+            "border" => Some(palette.border.to_rgb_hex()),
             _ => None,
         };
         match value {
@@ -1565,11 +1530,11 @@ pub extern "C" fn glint_theme_export_fcitx5(
              GlowDurationMs={glow_duration}\n\
              GlowIntensity={glow_intensity:.2}\n\
              ReduceMotion={reduce_motion}\n",
-            foreground = palette.foreground,
-            bg = palette.background,
-            border = palette.border,
-            highlight = palette.highlight,
-            accent = palette.accent,
+            foreground = palette.foreground.to_rgb_hex(),
+            bg = palette.background.to_rgb_hex(),
+            border = palette.border.to_rgb_hex(),
+            highlight = palette.highlight.to_rgb_hex(),
+            accent = palette.accent.to_rgb_hex(),
             glow_enabled = if glow.enabled { 1 } else { 0 },
             glow_duration = glow.duration_ms,
             glow_intensity = glow.intensity,
