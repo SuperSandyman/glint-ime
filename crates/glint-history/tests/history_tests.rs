@@ -557,6 +557,55 @@ fn async_writer_is_non_blocking_flushes_and_persists() {
 }
 
 #[test]
+fn async_drop_is_non_blocking_and_preserves_queued_records() {
+    let dir = TempDir::new("async-drop");
+    let (store, _) = HistoryStore::open(config(&dir).max_entries(1000)).unwrap();
+    let store = Arc::new(store);
+    let writer = AsyncHistory::spawn(Arc::clone(&store), 256);
+    let count = 128usize;
+    for i in 0..count {
+        let reading = format!("よみ{:03}", i);
+        let surface = format!("表記{:03}", i);
+        assert_eq!(
+            writer
+                .record_commit_async(
+                    &reading,
+                    &surface,
+                    CommitKind::ExplicitSelection,
+                    false,
+                    T0 + i as u64
+                )
+                .unwrap(),
+            AsyncRecordStatus::Enqueued
+        );
+    }
+    let started = Instant::now();
+    drop(writer);
+    let drop_elapsed = started.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_millis(100),
+        "dropping the last writer blocked for {drop_elapsed:?}"
+    );
+
+    // The detached worker must drain every already-queued record, then exit.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let total: u64 = store.entries().iter().map(|e| e.count).sum();
+        if total == count as u64 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "queued records were lost on drop");
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(store);
+    let (reopened, warnings) = HistoryStore::open(config(&dir).max_entries(1000)).unwrap();
+    assert!(warnings.is_empty());
+    let total: u64 = reopened.entries().iter().map(|e| e.count).sum();
+    assert_eq!(total, count as u64);
+    assert!(tmp_files(&dir.path).is_empty());
+}
+
+#[test]
 fn invalid_inputs_and_configs_are_rejected() {
     let dir = TempDir::new("invalid");
     let (store, _) = HistoryStore::open(config(&dir)).unwrap();

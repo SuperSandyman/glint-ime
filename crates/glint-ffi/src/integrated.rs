@@ -12,10 +12,22 @@ use glint_core::{
 
 use glint_mitsume::{GlintMitsume, ModelSpec};
 use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, TryLockError, Weak,
+    },
     time::SystemTime,
 };
+
+fn try_lock_unpoisoned<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
 
 // Explicit conversions first, newest submission first within each class.
 struct Model {
@@ -24,24 +36,40 @@ struct Model {
     wake: std::sync::Condvar,
 }
 impl Model {
+    fn with_engine<T>(
+        &self,
+        convert: impl FnOnce(&mut GlintMitsume) -> Result<T, ConversionError>,
+    ) -> Result<T, ConversionError> {
+        let mut engine = super::lock_unpoisoned(&self.engine);
+        // Catch inside the guard's critical section: the guard itself stays
+        // outside the unwind, so a panicking inference cannot poison it.
+        catch_unwind(AssertUnwindSafe(|| convert(&mut engine)))
+            .unwrap_or_else(|_| Err(ConversionError::Failed("mitsume conversion panicked".into())))
+    }
+
     fn run<T>(
         &self,
         work: &Work,
         convert: impl FnOnce(&mut GlintMitsume) -> Result<T, ConversionError>,
     ) -> Result<T, ConversionError> {
         let ticket = (work.live, std::cmp::Reverse(work.serial));
-        let mut waiting = self.waiting.lock().unwrap();
+        let mut waiting = super::lock_unpoisoned(&self.waiting);
         waiting.insert(ticket);
         while work.valid() {
             if waiting.first() == Some(&ticket) {
-                if let Ok(mut engine) = self.engine.try_lock() {
+                if let Some(mut engine) = try_lock_unpoisoned(&self.engine) {
                     waiting.remove(&ticket);
                     drop(waiting);
-                    let result = if work.valid() {
-                        convert(&mut engine)
-                    } else {
-                        Err(ConversionError::DeadlineExceeded)
-                    };
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        if work.valid() {
+                            convert(&mut engine)
+                        } else {
+                            Err(ConversionError::DeadlineExceeded)
+                        }
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(ConversionError::Failed("mitsume conversion panicked".into()))
+                    });
                     drop(engine);
                     self.wake.notify_all();
                     return result;
@@ -51,7 +79,7 @@ impl Model {
             waiting = self
                 .wake
                 .wait_timeout(waiting, std::time::Duration::from_millis(3))
-                .unwrap()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .0;
         }
         waiting.remove(&ticket);
@@ -74,8 +102,8 @@ fn shared_model(config: &Config) -> Arc<Model> {
         config.model_threads,
         config.model_lm_quant,
     );
-    let mut models = MODELS.lock().unwrap();
-    models.retain(|(_, m)| m.strong_count() > 0);
+    let mut models = super::lock_unpoisoned(&MODELS);
+    models.retain(|(_, m)| m.upgrade().is_some());
     let model = models
         .iter()
         .find(|(s, _)| s == &spec)
@@ -106,7 +134,7 @@ fn corrector(config: &Config) -> Option<Arc<glint_typo::TypoEngine>> {
     if !root.is_dir() {
         return None;
     }
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = super::lock_unpoisoned(&CACHE);
     if let Some((path, auto, show, model)) = &*cache {
         if path == &root && *auto == config.typo_auto && *show == config.typo_show {
             return Some(model.clone());
@@ -135,10 +163,10 @@ impl ConversionAdapter for Backend {
         "mitsume"
     }
     fn convert(&mut self, r: &ConversionRequest) -> Result<Vec<Candidate>, ConversionError> {
-        self.model.engine.lock().unwrap().convert(r)
+        self.model.with_engine(|engine| engine.convert(r))
     }
     fn convert_live(&mut self, r: &ConversionRequest) -> Result<Vec<Candidate>, ConversionError> {
-        self.model.engine.lock().unwrap().convert_live(r)
+        self.model.with_engine(|engine| engine.convert_live(r))
     }
     fn convert_pending(
         &mut self,
@@ -154,34 +182,38 @@ impl ConversionAdapter for Backend {
         })
     }
     fn correct(&self, r: &ConversionRequest) -> Option<TypoResult> {
-        if !glint_core::romaji::correction_eligible(&r.raw) {
-            return None;
-        }
-        let engine = self.corrector.as_ref()?;
-        let mut request = glint_typo::TypoRequest::new(&r.raw).with_left_context(&r.context);
-        if glint_core::romaji::is_kana_reading(&r.reading) {
-            request = request.with_original_reading(&r.reading);
-        }
-        let result = engine.analyze(&request).ok()?;
-        let decision = match result.decision {
-            glint_typo::TypoDecision::KeepOriginal => return None,
-            glint_typo::TypoDecision::PresentSuggestions => TypoDecision::PresentSuggestions,
-            glint_typo::TypoDecision::PreferTopCandidate => TypoDecision::PreferTopCandidate,
-        };
-        let top = result.candidates.into_iter().next()?;
-        if top.reading == r.reading || !glint_core::romaji::is_kana_reading(&top.reading) {
-            return None;
-        }
-        Some(TypoResult {
-            original_reading: r.reading.clone(),
-            decision,
-            model_id: result.model_id,
-            suggestions: vec![TypoSuggestion {
-                reading: top.reading,
-                confidence: top.confidence,
-                reason: top.edit_kind,
-            }],
-        })
+        catch_unwind(AssertUnwindSafe(|| {
+            if !glint_core::romaji::correction_eligible(&r.raw) {
+                return None;
+            }
+            let engine = self.corrector.as_ref()?;
+            let mut request = glint_typo::TypoRequest::new(&r.raw).with_left_context(&r.context);
+            if glint_core::romaji::is_kana_reading(&r.reading) {
+                request = request.with_original_reading(&r.reading);
+            }
+            let result = engine.analyze(&request).ok()?;
+            let decision = match result.decision {
+                glint_typo::TypoDecision::KeepOriginal => return None,
+                glint_typo::TypoDecision::PresentSuggestions => TypoDecision::PresentSuggestions,
+                glint_typo::TypoDecision::PreferTopCandidate => TypoDecision::PreferTopCandidate,
+            };
+            let top = result.candidates.into_iter().next()?;
+            if top.reading == r.reading || !glint_core::romaji::is_kana_reading(&top.reading) {
+                return None;
+            }
+            Some(TypoResult {
+                original_reading: r.reading.clone(),
+                decision,
+                model_id: result.model_id,
+                suggestions: vec![TypoSuggestion {
+                    reading: top.reading,
+                    confidence: top.confidence,
+                    reason: top.edit_kind,
+                }],
+            })
+        }))
+        .ok()
+        .flatten()
     }
 }
 
@@ -240,34 +272,148 @@ impl Index {
 
 struct Packs {
     shards: Arc<Vec<std::sync::OnceLock<Index>>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
-// Reload drops the old shard references immediately. Only addon unload
-// must wait for outstanding code before dlclose.
-static LOADERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
-fn spawn_loader(load: impl FnOnce() + Send + 'static) {
-    let mut loaders = LOADERS.lock().unwrap();
-    loaders.retain(|h| !h.is_finished());
-    loaders.push(std::thread::spawn(load));
-}
-#[no_mangle]
-pub extern "C" fn glint_dictionary_shutdown() {
-    let handles = std::mem::take(&mut *LOADERS.lock().unwrap_or_else(|e| e.into_inner()));
-    for worker in handles {
-        let _ = worker.join();
+impl Drop for Packs {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
     }
 }
+
+struct LoadGeneration {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+struct LoaderRegistration {
+    #[allow(dead_code)]
+    generation: u64,
+    #[allow(dead_code)]
+    cancel: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+struct LoaderRegistry {
+    next_generation: u64,
+    current: Option<Arc<AtomicBool>>,
+    handles: Vec<LoaderRegistration>,
+}
+
+// Explicit generation/cancellation replaces reference-count probing and a
+// serialized execution slot bounds how many loaders can actually run at once.
+// Reload/shutdown only wait when explicitly required by shutdown.
+static LOADERS: Mutex<LoaderRegistry> = Mutex::new(LoaderRegistry {
+    next_generation: 0,
+    current: None,
+    handles: Vec::new(),
+});
+static LOADER_SLOT: Mutex<()> = Mutex::new(());
+
+fn new_load_generation() -> LoadGeneration {
+    let mut registry = super::lock_unpoisoned(&LOADERS);
+    if let Some(previous) = registry.current.take() {
+        previous.store(true, Ordering::Release);
+    }
+    let mut live = Vec::with_capacity(registry.handles.len());
+    for registration in registry.handles.drain(..) {
+        if registration.handle.is_finished() {
+            let _ = registration.handle.join();
+        } else {
+            live.push(registration);
+        }
+    }
+    registry.handles = live;
+    registry.next_generation = registry.next_generation.saturating_add(1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    registry.current = Some(Arc::clone(&cancel));
+    LoadGeneration {
+        id: registry.next_generation,
+        cancel,
+    }
+}
+
+fn run_loader_caught<F>(cancel: &AtomicBool, load: F)
+where
+    F: FnOnce(&AtomicBool),
+{
+    let _slot = super::lock_unpoisoned(&LOADER_SLOT);
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+    if catch_unwind(AssertUnwindSafe(|| load(cancel))).is_err() {
+        eprintln!("glint: dictionary loader panicked");
+    }
+}
+
+fn spawn_loader<F>(generation: LoadGeneration, load: F)
+where
+    F: FnOnce(&AtomicBool) + Send + 'static,
+{
+    let gen_id = generation.id;
+    let cancel = Arc::clone(&generation.cancel);
+    let worker_cancel = Arc::clone(&generation.cancel);
+    let spawned = std::thread::Builder::new()
+        .name("glint-dict-loader".to_string())
+        .spawn(move || run_loader_caught(&worker_cancel, load));
+    match spawned {
+        Ok(handle) => {
+            let mut registry = super::lock_unpoisoned(&LOADERS);
+            if registry.next_generation != gen_id {
+                cancel.store(true, Ordering::Release);
+            }
+            registry.handles.push(LoaderRegistration {
+                generation: gen_id,
+                cancel: generation.cancel,
+                handle,
+            });
+        }
+        Err(e) => eprintln!("glint: failed to spawn dictionary loader: {e}"),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn glint_dictionary_shutdown() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let handles: Vec<_> = {
+            let mut registry = super::lock_unpoisoned(&LOADERS);
+            if let Some(current) = registry.current.take() {
+                current.store(true, Ordering::Release);
+            }
+            registry
+                .handles
+                .drain(..)
+                .map(|registration| {
+                    registration.cancel.store(true, Ordering::Release);
+                    registration.handle
+                })
+                .collect()
+        };
+        for worker in handles {
+            let _ = worker.join();
+        }
+    }));
+}
+
 fn packs(background: bool) -> Arc<Packs> {
+    packs_at(default_data_dir().join("dict"), background)
+}
+
+fn packs_at(root: PathBuf, background: bool) -> Arc<Packs> {
     type Cache = (PathBuf, Option<SystemTime>, Weak<Packs>);
-    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let root = default_data_dir().join("dict");
+    static CACHE: Mutex<Vec<Cache>> = Mutex::new(Vec::new());
     let stamp = root
         .join("state.json")
         .metadata()
         .and_then(|m| m.modified())
         .ok();
-    let mut cache = CACHE.lock().unwrap();
-    if let Some((path, mtime, dict)) = &*cache {
-        if path == &root && mtime == &stamp {
+    let mut cache = super::lock_unpoisoned(&CACHE);
+    if let Some((_, mtime, dict)) = cache
+        .iter()
+        .find(|(path, _, _)| path == &root)
+    {
+        if mtime == &stamp {
             if let Some(shared) = dict.upgrade() {
                 return shared;
             }
@@ -282,16 +428,19 @@ fn packs(background: bool) -> Arc<Packs> {
             .map(|_| Default::default())
             .collect(),
     );
-    let dest = shards.clone();
+    let dest = Arc::clone(&shards);
     let dir = root.join("packs");
-    let load = move || {
+    let load = move |cancel: &AtomicBool| {
         for ((id, version), slot) in state.enabled.into_iter().zip(dest.iter()) {
-            if Arc::strong_count(&dest) == 1 {
+            if cancel.load(Ordering::Acquire) {
                 break;
             }
             let path = dir.join(&id).join(&version);
             match glint_dict::verify_pack_dir(&path, Default::default()) {
                 Ok(pack) if pack.manifest.pack_id == id && pack.manifest.version == version => {
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
                     let _ = slot.set(Index::new(pack.entries));
                 }
                 _ => eprintln!("glint: ignoring invalid pack {id}/{version}"),
@@ -300,15 +449,28 @@ fn packs(background: bool) -> Arc<Packs> {
     };
     // A session can observe a new state.json before Fcitx requests reload.
     let replacing = cache
-        .as_ref()
-        .is_some_and(|(_, _, old)| old.strong_count() > 0);
-    if (background || replacing) && !shards.is_empty() {
-        spawn_loader(load);
+        .iter()
+        .find(|(path, _, _)| path == &root)
+        .is_some_and(|(_, _, old)| old.upgrade().is_some());
+    let generation = new_load_generation();
+    let cancel = Arc::clone(&generation.cancel);
+    let load_in_background = (background || replacing) && !shards.is_empty();
+    let pack_cancel = if load_in_background {
+        spawn_loader(generation, load);
+        Some(cancel)
     } else {
-        load();
-    }
-    let shared = Arc::new(Packs { shards });
-    *cache = Some((root, stamp, Arc::downgrade(&shared)));
+        if !shards.is_empty() {
+            run_loader_caught(&cancel, load);
+        }
+        None
+    };
+    let shared = Arc::new(Packs {
+        shards,
+        cancel: pack_cancel,
+    });
+    cache.retain(|(path, _, weak)| path == &root || weak.upgrade().is_some());
+    cache.retain(|(path, _, _)| path != &root);
+    cache.push((root, stamp, Arc::downgrade(&shared)));
     shared
 }
 
@@ -320,9 +482,11 @@ pub extern "C" fn glint_dictionary_preload() -> *mut GlintDictionary {
 }
 #[no_mangle]
 pub unsafe extern "C" fn glint_dictionary_free(p: *mut GlintDictionary) {
-    if !p.is_null() {
-        drop(unsafe { Box::from_raw(p) });
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !p.is_null() {
+            drop(unsafe { Box::from_raw(p) });
+        }
+    }));
 }
 
 struct Lookup {
@@ -435,21 +599,167 @@ pub fn build_session(config: Config) -> Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    static DICT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn wait_loaded(packs: &Packs) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if packs.shards.iter().all(|slot| slot.get().is_some()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
 
     #[test]
     fn dropping_packs_does_not_wait_for_loader() {
+        let _guard = super::super::lock_unpoisoned(&DICT_TEST_LOCK);
         let old = Packs {
             shards: Arc::default(),
+            cancel: None,
         };
         let dest = old.shards.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        spawn_loader(move || {
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        spawn_loader(new_load_generation(), move |_| {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
             drop(dest);
         });
+        let started = Instant::now();
         drop(old);
+        assert!(started.elapsed() < Duration::from_millis(100));
         tx.send(()).expect("loader must still be waiting");
         glint_dictionary_shutdown();
+    }
+
+    #[test]
+    fn dictionary_loader_cancel_and_panic_are_contained() {
+        let _guard = super::super::lock_unpoisoned(&DICT_TEST_LOCK);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let generation = new_load_generation();
+        let old_cancel = Arc::clone(&generation.cancel);
+        spawn_loader(generation, move |cancel| {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            done_tx.send(cancel.load(Ordering::Acquire)).unwrap();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("loader should start");
+        let _next_generation = new_load_generation();
+        assert!(old_cancel.load(Ordering::Acquire), "old generation must be cancelled");
+        release_tx.send(()).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "old loader must observe cancellation"
+        );
+
+        // A panicking loader is caught; shutdown still joins cleanly and a
+        // later generation can run normally.
+        let panic_started = Arc::new(AtomicBool::new(false));
+        let panic_worker = Arc::clone(&panic_started);
+        spawn_loader(new_load_generation(), move |_| {
+            panic_worker.store(true, Ordering::Release);
+            panic!("simulated loader panic");
+        });
+        let start = Instant::now();
+        while !panic_started.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(2), "panic loader did not start");
+            std::thread::yield_now();
+        }
+        glint_dictionary_shutdown();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_worker = Arc::clone(&ran);
+        spawn_loader(new_load_generation(), move |_| {
+            ran_worker.store(true, Ordering::Release);
+        });
+        let start = Instant::now();
+        while !ran.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(2), "reload after panic did not run");
+            std::thread::yield_now();
+        }
+        glint_dictionary_shutdown();
+        assert!(ran.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dictionary_shutdown_and_reload_are_safe() {
+        let _guard = super::super::lock_unpoisoned(&DICT_TEST_LOCK);
+        let root = std::env::temp_dir().join(format!(
+            "glint-ffi-dict-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/dict/common_valid.tsv");
+        let manager = glint_dict::DictManager::open(&root);
+        let options = glint_dict::ImportOptions::new(
+            "sample",
+            "1",
+            "CC0-1.0 (synthetic test fixture)",
+            "synthetic:fixture",
+        );
+        manager.import_tsv(&fixture, &options).unwrap();
+        let mut manager = glint_dict::DictManager::open(&root);
+        manager.enable("sample", "1").unwrap();
+
+        let first = packs_at(root.clone(), true);
+        assert!(wait_loaded(&first), "initial background load must finish");
+        let cached = packs_at(root.clone(), false);
+        assert!(Arc::ptr_eq(&first, &cached), "unchanged state reuses packs");
+
+        std::thread::sleep(Duration::from_millis(20));
+        let state_path = root.join("state.json");
+        let mut bytes = std::fs::read(&state_path).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&state_path, bytes).unwrap();
+        let reloaded = packs_at(root.clone(), true);
+        assert!(!Arc::ptr_eq(&first, &reloaded), "changed state creates new packs");
+        assert!(wait_loaded(&reloaded), "reloaded background load must finish");
+        glint_dictionary_shutdown();
+        drop((first, cached, reloaded));
+
+        // Shutdown must not prevent a later reload from starting fresh work.
+        let after_shutdown = packs_at(root.clone(), true);
+        assert!(wait_loaded(&after_shutdown), "reload after shutdown must finish");
+        glint_dictionary_shutdown();
+        drop(after_shutdown);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_panic_inside_lock_is_caught_and_next_conversion_recovers() {
+        let model = Model {
+            engine: Mutex::new(GlintMitsume::new(ModelSpec::new(
+                "/nonexistent/libmitsume_ggml.so",
+                "/nonexistent/model",
+            ))),
+            waiting: Default::default(),
+            wake: Default::default(),
+        };
+        let work = Work::new(Arc::default(), false, 5_000);
+        let panicked = model.run(&work, |_| -> Result<(), ConversionError> {
+            panic!("simulated inference panic");
+        });
+        assert!(matches!(panicked, Err(ConversionError::Failed(_))));
+        assert!(!model.engine.is_poisoned());
+        assert_eq!(model.run(&work, |_| Ok(7)).unwrap(), 7);
+        assert!(!model.engine.is_poisoned());
+
+        let panicked = model.with_engine(|_| -> Result<(), ConversionError> {
+            panic!("simulated direct panic");
+        });
+        assert!(matches!(panicked, Err(ConversionError::Failed(_))));
+        assert!(!model.engine.is_poisoned());
+        assert_eq!(model.with_engine(|_| Ok(9)).unwrap(), 9);
     }
 
     #[test]
@@ -459,7 +769,7 @@ mod tests {
             model_id: "queue-test".into(),
             ..Config::default()
         });
-        let lock = model.engine.lock().unwrap();
+        let lock = super::super::lock_unpoisoned(&model.engine);
         let order = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             let cancelled = Arc::new(AtomicU64::new(0));
@@ -473,14 +783,14 @@ mod tests {
                 let (m, seen) = (&model, &order);
                 scope.spawn(move || {
                     let result = m.run(&work, |_| {
-                        seen.lock().unwrap().push(i);
+                        super::super::lock_unpoisoned(seen).push(i);
                         Ok(())
                     });
                     assert_eq!(result.is_ok(), i != 0);
                 });
             }
             let start = std::time::Instant::now();
-            while model.waiting.lock().unwrap().len() != 4 {
+            while super::super::lock_unpoisoned(&model.waiting).len() != 4 {
                 assert!(start.elapsed().as_secs() < 2);
                 std::thread::yield_now();
             }
@@ -506,6 +816,7 @@ mod tests {
             },
             packs: Arc::new(Packs {
                 shards: Arc::default(),
+                cancel: None,
             }),
         };
         assert_eq!(
