@@ -121,6 +121,7 @@ for f in \
   docs/UNINSTALL.md \
   docs/MOZC-ROLLBACK.md \
   docs/CONFIG.md \
+  docs/STABILITY.md \
   docs/LICENSE-POLICY.md \
   config/glint-ime.config.example.toml; do
   test -e "$f" || { echo "missing required file: $f" >&2; exit 1; }
