@@ -9,3 +9,6 @@ repository.workspace = true
 [lib]
 name = "glint_core"
 path = "src/lib.rs"
+
+[dependencies]
+glint-history = { path = "../glint-history" }

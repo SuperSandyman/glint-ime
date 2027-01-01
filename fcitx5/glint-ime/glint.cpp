@@ -7,10 +7,8 @@
 //    Rust worker; key events return immediately and a one-shot timer polls
 //    glint_session_poll only while pending work / a glow animation exists.
 //    When idle no timer is armed (idle drawing stopped).
-//  * Standard Fcitx5 InputPanel (preedit + candidate list) is used, so the
-//    standard UI fallback (classicui / testui) renders everything. W1 theme
-//    palette/glow settings from glint-ffi drive a low-intensity, disableable
-//    preedit highlight that respects motion_reduce.
+//  * Glint uses Wayland input panels, with Fcitx handling other and
+//    client-side panels. Animation frames never rewrite the client preedit.
 
 #include <algorithm>
 #include <chrono>
@@ -47,6 +45,7 @@
 #include <fcitx/userinterface.h>
 
 #include "glint.h"
+#include "panel.h"
 
 namespace {
 
@@ -167,15 +166,14 @@ struct Snapshot {
     std::vector<std::string> surfaces;
     size_t selected = 0;
     int cursor = -1;
-    bool highlight = false;
+    bool converting = false;
     uint64_t generation = 0;
     bool valid = false;
 
     bool operator==(const Snapshot &other) const {
         return preedit == other.preedit && surfaces == other.surfaces &&
                selected == other.selected && cursor == other.cursor &&
-               highlight == other.highlight &&
-               generation == other.generation;
+               converting == other.converting && generation == other.generation;
     }
 };
 
@@ -185,8 +183,9 @@ struct ContextState {
     bool panelHidden = false;
     Snapshot snapshot;
     uint64_t previewDueMs = 0;
+    bool customPreview = false;
     bool glowActive = false;
-    bool glowVisualOn = false;
+    double alpha = 0;
     uint64_t glowStartMs = 0;
     uint64_t glowDurationMs = 0;
 };
@@ -207,6 +206,8 @@ public:
         const char *diagEnv = std::getenv("GLINT_ADDON_DIAG");
         diag_ = diagEnv && diagEnv[0] != '\0' && std::strcmp(diagEnv, "0") != 0;
 
+        panel_.init(instance_->addonManager().addon("wayland", false));
+        packs_.reset(glint_dictionary_preload());
         initConfigSignature();
         refreshTheme();
 
@@ -217,6 +218,7 @@ public:
                 auto *ic = static_cast<fcitx::InputContextEvent &>(event)
                                .inputContext();
                 if (ic) {
+                    panel_.hide(ic);
                     states_.erase(ic);
                     diag("context:destroyed");
                 }
@@ -277,6 +279,8 @@ public:
             timer_.reset();
         }
         states_.clear();
+        packs_.reset();
+        glint_dictionary_shutdown();
     }
 
     std::vector<fcitx::InputMethodEntry> listInputMethods() override {
@@ -342,7 +346,7 @@ public:
                 if (isSensitive(ic)) {
                     applyProtected(ic, state, true);
                     state.glowActive = false;
-                    state.glowVisualOn = false;
+                    state.alpha = 0;
                     state.snapshot.valid = false;
                     state.panelHidden = false;
                     clearPanelDisplay(ic);
@@ -458,11 +462,23 @@ private:
     }
 
     uint64_t statSignature() const {
-        if (configPath_.empty()) {
+        std::string data;
+        if (const auto *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+            data = xdg;
+        } else if (const auto *home = std::getenv("HOME")) {
+            data = std::string(home) + "/.local/share";
+        }
+        const auto root = data + "/glint-ime/dict/";
+        return fileSignature(configPath_) ^ (fileSignature(root + "state.json") << 1) ^
+               (fileSignature(root + "user.tsv") << 2);
+    }
+
+    static uint64_t fileSignature(const std::string &path) {
+        if (path.empty()) {
             return 0;
         }
         struct stat st {};
-        if (::stat(configPath_.c_str(), &st) != 0) {
+        if (::stat(path.c_str(), &st) != 0) {
             return 0;
         }
         const uint64_t mtime =
@@ -503,6 +519,7 @@ private:
     }
 
     void reloadSessions(uint64_t now) {
+        packs_.reset(glint_dictionary_preload());
         const char *path = configPath_.empty() ? nullptr : configPath_.c_str();
         bool any = false;
         for (auto &entry : states_) {
@@ -551,6 +568,7 @@ private:
             glint_string_free(resolvedRaw);
         }
         resolvedTheme_ = resolved;
+        panel_.theme(resolved);
         glowEnabled_ = glint_theme_glow_enabled(resolved.c_str()) != 0;
         glowDurationMs_ =
             static_cast<uint64_t>(std::max(0, glint_theme_glow_duration_ms(resolved.c_str())));
@@ -628,7 +646,7 @@ private:
         state.snapshot.valid = false;
         if (sensitive) {
             state.glowActive = false;
-            state.glowVisualOn = false;
+            state.alpha = 0;
             state.panelHidden = false;
             clearPanelDisplay(ic);
             diag("protected:on");
@@ -693,7 +711,7 @@ private:
         // commitString() into a soon-to-be-password field.
         applyProtected(ic, state, true);
         state.glowActive = false;
-        state.glowVisualOn = false;
+        state.alpha = 0;
         state.snapshot.valid = false;
         state.panelHidden = false;
         clearPanelDisplay(ic);
@@ -702,7 +720,7 @@ private:
 
     void hidePanel(fcitx::InputContext *ic, ContextState &state) {
         state.glowActive = false;
-        state.glowVisualOn = false;
+        state.alpha = 0;
         state.previewDueMs = 0;
         state.panelHidden = true;
         state.snapshot.valid = false;
@@ -713,6 +731,7 @@ private:
         if (!ic) {
             return;
         }
+        panel_.hide(ic);
         ic->inputPanel().setCandidateList(nullptr);
         ic->inputPanel().setAuxUp(fcitx::Text());
         ic->inputPanel().setPreedit(fcitx::Text());
@@ -747,7 +766,7 @@ private:
         const uint64_t now = elapsedMs();
         if (state.session) {
             if (!isSensitive(ic) && ic->hasFocus()) {
-                if (glint_session_commit_selected(state.session.get()) ==
+                if (glint_session_commit_implicit(state.session.get()) ==
                     GLINT_OK) {
                     commitPending(ic, state);
                 }
@@ -755,7 +774,7 @@ private:
             clearSessionComposition(state.session.get(), now);
         }
         state.glowActive = false;
-        state.glowVisualOn = false;
+        state.alpha = 0;
         state.panelHidden = false;
         state.snapshot.valid = false;
         clearPanelDisplay(ic);
@@ -846,21 +865,10 @@ private:
         if (!state.session) {
             return;
         }
-        const int motion = glint_theme_motion_reduced();
-        if (glint_theme_can_animate(motion, resolvedTheme_.c_str()) == 0) {
-            return;
-        }
-        glowIntensity_ = glint_theme_glow_intensity(resolvedTheme_.c_str());
-        if (glowIntensity_ <= 0.0) {
-            return;
-        }
-        const int duration =
-            glint_theme_glow_duration_ms(resolvedTheme_.c_str());
-        if (duration < 120) {
-            return;
-        }
+        if (!canAnimate_) return;
+        const int duration = static_cast<int>(glowDurationMs_);
         state.glowActive = true;
-        state.glowVisualOn = true;
+        state.alpha = glowIntensity_;
         state.glowStartMs = now;
         state.glowDurationMs = static_cast<uint64_t>(duration);
         diag("glow:start:" + std::to_string(duration));
@@ -869,24 +877,17 @@ private:
 
     void updateGlow(ContextState &state, uint64_t now) {
         if (!state.glowActive) {
-            state.glowVisualOn = false;
+            state.alpha = 0;
             return;
         }
         if (now >= state.glowStartMs + state.glowDurationMs) {
             state.glowActive = false;
-            state.glowVisualOn = false;
+            state.alpha = 0;
             diag("glow:stop");
             return;
         }
         const uint64_t elapsed = now - state.glowStartMs;
-        const uint64_t span = std::max<uint64_t>(24, state.glowDurationMs / 3);
-        const uint64_t cycle = span * 2;
-        const double intensity = std::clamp(glowIntensity_, 0.0, 0.35);
-        // Low intensity -> short soft pulse; high (max 0.35) -> still subtle.
-        const double duty = 0.25 + intensity;
-        const uint64_t pos = elapsed % cycle;
-        state.glowVisualOn =
-            static_cast<double>(pos) < static_cast<double>(cycle) * duty;
+        state.alpha = glint_glow_alpha(elapsed, state.glowDurationMs, glowIntensity_);
     }
 
     void refreshPanel(fcitx::InputContext *ic, ContextState &state, bool force,
@@ -930,13 +931,13 @@ private:
         }
         const uint64_t generation = glint_session_generation(session);
 
-        if (!preview && count > 0 && surfaces != state.snapshot.surfaces) {
+        if (!preview && count > 0 && (surfaces != state.snapshot.surfaces || selected != state.snapshot.selected || !state.snapshot.converting)) {
             maybeStartGlow(state, now);
         }
         updateGlow(state, now);
-        const bool highlight = !preview && state.glowVisualOn && glowIntensity_ > 0.0;
 
-        Snapshot snapshot{preedit, surfaces, selected, cursor, highlight,
+
+        Snapshot snapshot{preedit, surfaces, selected, cursor, !preview,
                           generation, true};
         if (!force && state.snapshot.valid && snapshot == state.snapshot) {
             return;
@@ -945,13 +946,7 @@ private:
 
         fcitx::Text preeditText;
         if (!preedit.empty()) {
-            if (highlight) {
-                preeditText = fcitx::Text(
-                    preedit,
-                    fcitx::TextFormatFlags(fcitx::TextFormatFlag::HighLight));
-            } else {
-                preeditText = fcitx::Text(preedit);
-            }
+            preeditText = fcitx::Text(preedit);
             if (cursor >= 0 && cursor <= static_cast<int>(preedit.size())) {
                 preeditText.setCursor(cursor);
             }
@@ -966,10 +961,12 @@ private:
             // inference. Its callbacks retain the old generation, so clicks
             // cannot commit it. Escape restores ASCII and ends the preview.
             const auto previous = ic->inputPanel().candidateList();
-            const bool keepPreview = glint_session_preview_count(session) > 0 && previous && previous->cursorIndex() < 0 &&
+            const bool keepPreview = glint_session_preview_count(session) > 0 && ((previous && previous->cursorIndex() < 0) || state.customPreview) &&
                 !preedit.empty() && static_cast<unsigned char>(preedit.front()) >= 0x80 &&
                 cursor == static_cast<int>(preedit.size());
             if (!keepPreview) {
+                panel_.hide(ic);
+                state.customPreview = false;
                 ic->inputPanel().setCandidateList(nullptr);
             }
         } else {
@@ -994,8 +991,17 @@ private:
                 list->setGlobalCursorIndex(static_cast<int>(index));
                 hint = "[" + std::to_string(index + 1) + "/" + std::to_string(total) + "]";
             }
-            ic->inputPanel().setAuxUp(fcitx::Text(hint));
-            ic->inputPanel().setCandidateList(std::move(list));
+            const bool custom = inlinePreedit && panel_.show(ic, surfaces,
+                hint, preview ? -1 : static_cast<int>(selected), preview ? 0 : state.alpha);
+            state.customPreview = custom && preview;
+            if (custom) {
+                ic->inputPanel().setAuxUp(fcitx::Text());
+                ic->inputPanel().setCandidateList(nullptr);
+            } else {
+                panel_.hide(ic);
+                ic->inputPanel().setAuxUp(fcitx::Text(hint));
+                ic->inputPanel().setCandidateList(std::move(list));
+            }
         }
         ic->updatePreedit();
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
@@ -1076,11 +1082,10 @@ private:
             if (state.glowActive) {
                 if (!ic->hasFocus() || state.panelHidden) {
                     state.glowActive = false;
-                    state.glowVisualOn = false;
+                    state.alpha = 0;
                 } else {
-                    const uint64_t before = state.glowVisualOn ? 1 : 0;
-                    refreshPanel(ic, state, false, now);
-                    (void)before;
+                    updateGlow(state, now);
+                    panel_.frame(ic, state.alpha);
                     if (state.glowActive) {
                         needMore = true;
                         nextDelay = std::min(nextDelay, kGlowFrameUsec);
@@ -1111,6 +1116,8 @@ private:
     bool configSigValid_ = false;
     uint64_t lastConfigCheckMs_ = 0;
 
+    std::unique_ptr<GlintDictionary, decltype(&glint_dictionary_free)> packs_{nullptr, &glint_dictionary_free};
+    GlintPanel panel_;
     std::string resolvedTheme_;
     bool glowEnabled_ = false;
     uint64_t glowDurationMs_ = 0;

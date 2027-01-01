@@ -1,14 +1,14 @@
-//! Minimal local-only history store for the W1 vertical slice.
-//!
-//! Full asynchronous/pack behavior is owned by W5 (`glint-history`); this W1
-//! implementation provides the safe foundation required by the core: local
-//! JSONL file, capacity limit, learning OFF switch, sensitive-input stop,
-//! atomic temp+fsync+rename saves and corrupt-file recovery.
+//! One asynchronous writer per history file shared by all input contexts.
+use glint_history::{
+    compute_score, now_unix_ms, AsyncHistory, AsyncRecordStatus, CommitKind, HistoryConfig,
+    HistoryStore, HistoryWarning,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, Weak},
+};
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+static WRITERS: Mutex<Vec<(PathBuf, Weak<AsyncHistory>)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -17,329 +17,186 @@ pub struct HistoryEntry {
     pub timestamp_secs: u64,
 }
 
-#[derive(Clone, Debug)]
 pub struct History {
     path: Option<PathBuf>,
     enabled: bool,
     max_entries: usize,
-    entries: Vec<HistoryEntry>,
-    half_life_days: f64,
+    writer: Option<Arc<AsyncHistory>>,
+    memory: Vec<HistoryEntry>,
     corrupt_backup: Option<PathBuf>,
 }
 
 impl History {
     pub fn in_memory(enabled: bool, max_entries: usize) -> Self {
-        Self {
-            path: None,
+        Self::load(None, enabled, max_entries)
+    }
+    pub fn load(path: Option<PathBuf>, enabled: bool, max_entries: usize) -> Self {
+        let mut h = Self {
+            path,
             enabled,
             max_entries: max_entries.max(1),
-            entries: Vec::new(),
-            half_life_days: 30.0,
+            writer: None,
+            memory: vec![],
             corrupt_backup: None,
-        }
+        };
+        h.set_enabled(enabled);
+        h
     }
-
-    pub fn load(
-        path: Option<PathBuf>,
-        enabled: bool,
-        max_entries: usize,
-    ) -> Self {
-        let mut history = Self::in_memory(enabled, max_entries);
-        history.path = path;
-        history.load_from_disk();
-        history
-    }
-
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
-
     pub fn corrupt_backup_path(&self) -> Option<&Path> {
         self.corrupt_backup.as_deref()
     }
-
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
-
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-    }
-
-    pub fn set_max_entries(&mut self, max_entries: usize) {
-        self.max_entries = max_entries.max(1);
-        self.trim();
-    }
-
-    pub fn entries(&self) -> &[HistoryEntry] {
-        &self.entries
-    }
-
-    pub fn set_half_life_days(&mut self, days: f64) {
-        if days > 0.0 && days.is_finite() {
-            self.half_life_days = days;
+        if !enabled {
+            self.writer = None;
+            return;
         }
-    }
-
-    fn load_from_disk(&mut self) {
-        let Some(path) = &self.path else {
+        let Some(path) = self.path.as_ref() else {
             return;
         };
-        if !path.exists() {
+        if self.writer.is_some() {
             return;
         }
-        let parsed = fs::read_to_string(path)
-            .ok()
-            .and_then(|text| parse_jsonl(&text));
-        match parsed {
-            Some(mut entries) => {
-                entries.sort_by_key(|e| e.timestamp_secs);
-                self.entries = entries;
-                self.trim();
+        let mut writers = WRITERS.lock().unwrap();
+        writers.retain(|(_, w)| w.strong_count() > 0);
+        if let Some(w) = writers
+            .iter()
+            .find(|(p, _)| p == path)
+            .and_then(|(_, w)| w.upgrade())
+        {
+            self.writer = Some(w);
+            return;
+        }
+        let Some(dir) = path.parent() else { return };
+        let cfg = HistoryConfig::with_dir(dir).max_entries(self.max_entries);
+        match HistoryStore::open(cfg) {
+            Ok((store, warnings)) => {
+                for w in warnings {
+                    if let HistoryWarning::CorruptFileQuarantined {
+                        quarantine_path, ..
+                    } = w
+                    {
+                        self.corrupt_backup = Some(quarantine_path.into());
+                    }
+                }
+                let w = Arc::new(AsyncHistory::spawn(Arc::new(store), 128));
+                writers.push((path.clone(), Arc::downgrade(&w)));
+                self.writer = Some(w);
             }
-            None => {
-                // Corrupt file: move aside and start from an empty history.
-                let backup = corrupt_name(path);
-                let _ = fs::rename(path, &backup);
-                self.corrupt_backup = Some(backup);
-                self.entries.clear();
+            Err(_) => {
+                self.enabled = false;
+                eprintln!("glint: history unavailable");
             }
         }
     }
-
-    fn trim(&mut self) {
-        if self.entries.len() > self.max_entries {
-            let excess = self.entries.len() - self.max_entries;
-            self.entries.drain(0..excess);
+    pub fn set_max_entries(&mut self, max: usize) {
+        self.max_entries = max.max(1);
+        if let Some(w) = &self.writer {
+            let _ = w.store().set_capacity(self.max_entries);
         }
+        self.memory
+            .drain(..self.memory.len().saturating_sub(self.max_entries));
     }
-
-    /// Record an explicit commit. Sensitive input and disabled learning are
-    /// skipped entirely. Returns true if the entry was recorded.
-    pub fn record(
+    pub fn entries(&self) -> Vec<HistoryEntry> {
+        let Some(w) = &self.writer else {
+            return self.memory.clone();
+        };
+        let mut rows: Vec<_> = w
+            .store()
+            .entries()
+            .into_iter()
+            .map(|e| HistoryEntry {
+                reading: e.reading,
+                surface: e.surface,
+                timestamp_secs: e.last_ms / 1000,
+            })
+            .collect();
+        rows.sort_by_key(|e| e.timestamp_secs);
+        rows
+    }
+    pub fn record(&mut self, reading: &str, surface: &str, secs: u64, sensitive: bool) -> bool {
+        self.record_selection(
+            reading,
+            surface,
+            secs.saturating_mul(1000),
+            sensitive,
+            false,
+        )
+    }
+    pub fn record_selection(
         &mut self,
         reading: &str,
         surface: &str,
-        timestamp_secs: u64,
+        ms: u64,
         sensitive: bool,
+        corrected: bool,
     ) -> bool {
-        if sensitive || !self.enabled || reading.is_empty() || surface.is_empty() {
+        if !self.enabled || sensitive || reading.is_empty() || surface.is_empty() {
             return false;
         }
-        self.entries.push(HistoryEntry {
-            reading: reading.to_string(),
-            surface: surface.to_string(),
-            timestamp_secs,
+        if let Some(w) = &self.writer {
+            let kind = if corrected {
+                CommitKind::CorrectionExplicitSelection
+            } else {
+                CommitKind::ExplicitSelection
+            };
+            return matches!(
+                w.record_commit_async(reading, surface, kind, sensitive, ms),
+                Ok(AsyncRecordStatus::Enqueued)
+            );
+        }
+        self.memory.push(HistoryEntry {
+            reading: reading.into(),
+            surface: surface.into(),
+            timestamp_secs: ms / 1000,
         });
-        self.trim();
-        let _ = self.save();
+        self.set_max_entries(self.max_entries);
         true
     }
-
-    /// Frequency × recency score; returns 0 when disabled or sensitive.
-    pub fn score(
-        &self,
-        reading: &str,
-        surface: &str,
-        now_secs: u64,
-        sensitive: bool,
-    ) -> f64 {
-        if sensitive || !self.enabled {
-            return 0.0;
+    pub fn score(&self, reading: &str, surface: &str, secs: u64, sensitive: bool) -> f64 {
+        if !self.enabled || sensitive {
+            return 0.;
         }
-        let half_life_secs = self.half_life_days * 86_400.0;
-        let mut total = 0.0;
-        for entry in &self.entries {
-            if entry.reading == reading && entry.surface == surface {
-                let age = now_secs.saturating_sub(entry.timestamp_secs) as f64;
-                let decay = if half_life_secs > 0.0 {
-                    0.5_f64.powf(age / half_life_secs)
-                } else {
-                    1.0
-                };
-                total += decay;
-            }
+        let now = secs.saturating_mul(1000);
+        if let Some(w) = &self.writer {
+            return w.store().score(reading, surface, now);
         }
-        total
+        self.memory
+            .iter()
+            .filter(|e| e.reading == reading && e.surface == surface)
+            .map(|e| compute_score(1, e.timestamp_secs.saturating_mul(1000), now, 30.))
+            .fold(0.0, |total, value| total + value)
     }
-
-    pub fn reset(&mut self) {
-        self.entries.clear();
-        let _ = self.save();
-    }
-
-    pub fn save(&mut self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut content = String::new();
-        for entry in &self.entries {
-            content.push_str(&format!(
-                "{{\"reading\":\"{}\",\"surface\":\"{}\",\"timestamp\":{}}}\n",
-                escape(&entry.reading),
-                escape(&entry.surface),
-                entry.timestamp_secs
-            ));
-        }
-        let tmp = path.with_file_name(format!(
-            "{}.tmp.{}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("history.jsonl"),
-            std::process::id()
-        ));
-        {
-            let mut file = fs::File::create(&tmp)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-        }
-        fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+    pub fn save(&self) -> Result<(), glint_history::HistoryError> {
+        if let Some(w) = &self.writer {
+            w.flush()?;
         }
         Ok(())
     }
-
+    pub fn reset(&mut self) {
+        self.memory.clear();
+        if let Some(w) = &self.writer {
+            let _ = w.flush();
+            let _ = w.store().reset();
+        }
+    }
     pub fn now_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
+        now_unix_ms() / 1000
     }
 }
-
-fn escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn unescape(value: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next()? {
-                '\\' => out.push('\\'),
-                '"' => out.push('"'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                _ => return None,
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Some(out)
-}
-
-fn parse_jsonl(text: &str) -> Option<Vec<HistoryEntry>> {
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let rest = line.trim();
-        if !(rest.starts_with('{') && rest.ends_with('}')) {
-            return None;
-        }
-        let body = &rest[1..rest.len() - 1];
-        let mut reading: Option<String> = None;
-        let mut surface: Option<String> = None;
-        let mut timestamp: Option<u64> = None;
-        for part in split_json_fields(body) {
-            let (key, raw) = part.split_once(':')?;
-            let key = key.trim();
-            let raw = raw.trim();
-            match key {
-                "\"reading\"" => {
-                    if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
-                        return None;
-                    }
-                    reading = Some(unescape(&raw[1..raw.len() - 1])?);
-                }
-                "\"surface\"" => {
-                    if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
-                        return None;
-                    }
-                    surface = Some(unescape(&raw[1..raw.len() - 1])?);
-                }
-                "\"timestamp\"" => {
-                    timestamp = Some(raw.parse::<u64>().ok()?);
-                }
-                _ => return None,
-            }
-        }
-        entries.push(HistoryEntry {
-            reading: reading?,
-            surface: surface?,
-            timestamp_secs: timestamp?,
-        });
-    }
-    Some(entries)
-}
-
-fn split_json_fields(body: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (idx, ch) in body.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_string && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if ch == ',' && !in_string {
-            out.push(&body[start..idx]);
-            start = idx + 1;
-        }
-    }
-    if start < body.len() {
-        out.push(&body[start..]);
-    }
-    out
-}
-
-fn corrupt_name(path: &Path) -> PathBuf {
-    let base = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("history.jsonl");
-    let mut candidate = path.with_file_name(format!("{base}.corrupt"));
-    let mut n = 1u32;
-    while candidate.exists() {
-        candidate = path.with_file_name(format!("{base}.corrupt.{n}"));
-        n += 1;
-    }
-    candidate
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -355,6 +212,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_commits_and_new_selections_share_one_writer() {
+        let dir = temp_dir("upgrade");
+        let path = dir.join("history.jsonl");
+        fs::write(&path, r#"{"reading":"きょう","surface":"今日","timestamp":100}"#).unwrap();
+        let mut a = History::load(Some(path.clone()), true, 100);
+        let mut b = History::load(Some(path.clone()), true, 100);
+        assert_eq!(a.score("きょう", "今日", 100, false), 1.0);
+        assert!(a.record("きょう", "今日", 101, false));
+        assert!(b.record("きょう", "京", 102, false));
+        b.save().unwrap();
+        assert!(b.score("きょう", "今日", 103, false) > a.score("きょう", "京", 103, false));
+        drop((a,b));
+        let c = History::load(Some(path), true, 100);
+        assert_eq!(c.entries().len(), 2);
+        assert!(c.corrupt_backup_path().is_none());
+    }
+
+    #[test]
     fn records_scores_and_caps_entries() {
         let dir = temp_dir("basic");
         let path = dir.join("history.jsonl");
@@ -362,10 +237,12 @@ mod tests {
         assert!(h.record("きょう", "今日", 100, false));
         assert!(h.record("かんじ", "漢字", 101, false));
         assert!(h.record("へんかん", "変換", 102, false));
+        h.save().unwrap();
         assert_eq!(h.entries().len(), 2);
         assert!(h.score("きょう", "今日", 200, false) == 0.0);
         assert!(h.score("へんかん", "変換", 102, false) > 0.0);
         // Reload from disk preserves entries.
+        drop(h);
         let reloaded = History::load(Some(path), true, 2);
         assert_eq!(reloaded.entries().len(), 2);
         assert_eq!(reloaded.entries()[1].surface, "変換");
@@ -393,6 +270,7 @@ mod tests {
         assert!(backup.exists());
         assert!(!path.exists());
         assert!(h.record("きょう", "今日", 5, false));
+        h.save().unwrap();
         assert!(path.exists());
     }
 
@@ -404,6 +282,7 @@ mod tests {
         h.record("きょう", "今日", 1, false);
         h.reset();
         assert!(h.entries().is_empty());
+        drop(h);
         let reloaded = History::load(Some(path), true, 10);
         assert!(reloaded.entries().is_empty());
     }

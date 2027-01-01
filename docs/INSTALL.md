@@ -3,7 +3,7 @@
 ## ビルドと導入
 
 Linux 向けのソース配布です。以下はリポジトリのルートで実行します。
-同梱の Nix Flake は x86_64-linux 用です。Nix を使わない場合は Rust と Cargo、C++20 コンパイラ、CMake 3.20 以上、Fcitx5 5.1.23 以上の本体と開発ファイル、Qt 6 Widgets と DBus の開発ファイルを用意し、各コマンドの `./scripts/nix.sh develop .#fcitx5 -c` を省略します。
+同梱の Nix Flake は x86_64-linux 用です。Nix を使わない場合は Rust と Cargo、C++20 コンパイラ、CMake 3.20 以上、Fcitx5 5.1.23 以上の本体と開発ファイル、pkg-config、PangoCairo、wayland-client、wayland-protocols、wayland-scanner、Qt 6 Widgets と DBus の開発ファイルを用意し、各コマンドの `./scripts/nix.sh develop .#fcitx5 -c` を省略します。
 
 ```sh
 # 一時ディレクトリで試す場合

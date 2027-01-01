@@ -29,13 +29,37 @@ pub struct AdapterOutcome {
 
 #[derive(Clone, Debug)]
 pub struct ConversionResult {
+    pub correction: Option<crate::typo::TypoResult>,
     pub generation: u64,
     pub outcomes: Vec<AdapterOutcome>,
     pub elapsed_ms: f64,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Superseded by a new submission or cancellation in the same input context.
+pub struct Work {
+    pub live: bool,
+    pub serial: u64,
+    current: Arc<AtomicU64>,
+    started: Instant,
+    budget_ms: u64,
+}
+impl Work {
+    pub fn new(current: Arc<AtomicU64>, live: bool, budget_ms: u64) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        current.store(serial, Ordering::Release);
+        Self { current, live, serial, started: Instant::now(), budget_ms }
+    }
+    pub fn valid(&self) -> bool {
+        self.current.load(Ordering::Acquire) == self.serial
+            && self.started.elapsed().as_millis() < u128::from(self.budget_ms)
+    }
+}
+
 enum WorkerCommand {
-    Job(ConversionJob, bool),
+    Job(ConversionJob, Work),
     ReplaceAdapter(Box<dyn ConversionAdapter + Send>),
 }
 
@@ -52,6 +76,7 @@ struct Shared {
 }
 
 pub struct ConversionRuntime {
+    current: Arc<AtomicU64>,
     shared: Arc<Shared>,
     rx: Receiver<ConversionResult>,
     join: Option<JoinHandle<()>>,
@@ -80,6 +105,7 @@ impl ConversionRuntime {
             Err(_) => None,
         };
         Self {
+            current: Arc::default(),
             shared,
             rx,
             join,
@@ -92,13 +118,17 @@ impl ConversionRuntime {
         self.enqueue(job, false)
     }
 
+    pub(crate) fn cancel(&self) {
+        self.current.store(0, Ordering::Release);
+    }
+
     pub(crate) fn enqueue(&self, job: ConversionJob, live: bool) -> bool {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown {
             return false;
         }
         // Only the latest reading can still be displayed by this session.
-        state.queue.retain(|cmd| !matches!(cmd, WorkerCommand::Job(_, true)));
+        state.queue.retain(|cmd| !matches!(cmd, WorkerCommand::Job(_, work) if work.live));
         let mut dropped = false;
         let mut job_count = state
             .queue
@@ -123,7 +153,8 @@ impl ConversionRuntime {
                 *counter += 1;
             }
         }
-        state.queue.push_back(WorkerCommand::Job(job, live));
+        let work = Work::new(self.current.clone(), live, job.budget_ms);
+        state.queue.push_back(WorkerCommand::Job(job, work));
         self.shared.condvar.notify_one();
         dropped
     }
@@ -169,6 +200,7 @@ impl ConversionRuntime {
     pub fn shutdown(&mut self) {
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.cancel();
             state.shutdown = true;
             self.shared.condvar.notify_all();
         }
@@ -207,11 +239,19 @@ fn worker_loop(
             Some(WorkerCommand::ReplaceAdapter(next)) => {
                 adapter = next;
             }
-            Some(WorkerCommand::Job(job, live)) => {
-                let started = Instant::now();
+            Some(WorkerCommand::Job(mut job, work)) => {
+                let started = work.started;
+                let correction = if work.valid() && job.requests.len() == 1 {
+                    catch_unwind(AssertUnwindSafe(|| adapter.correct(&job.requests[0]))).ok().flatten()
+                } else { None };
+                if let Some(top) = correction.as_ref().and_then(|r| r.suggestions.first()) {
+                    job.requests.push(ConversionRequest {
+                        reading: top.reading.clone(), ..job.requests[0].clone()
+                    });
+                }
                 let mut outcomes = Vec::with_capacity(job.requests.len());
                 for request in &job.requests {
-                    if started.elapsed().as_millis() as u64 > job.budget_ms {
+                    if !work.valid() {
                         outcomes.push(AdapterOutcome {
                             result: Err(ConversionError::DeadlineExceeded),
                             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -220,11 +260,11 @@ fn worker_loop(
                     }
                     let call_started = Instant::now();
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        if live {
-                            adapter.convert_live(request)
-                        } else {
-                            adapter.convert(request)
+                        // Preserve outcome indices, but never submit raw letters to Mitsume.
+                        if !crate::romaji::is_kana_reading(&request.reading) {
+                            return Ok(Vec::new());
                         }
+                        adapter.convert_pending(request, &work)
                     }))
                     .unwrap_or_else(|_| Err(ConversionError::Failed("adapter panicked".to_string())));
                     outcomes.push(AdapterOutcome {
@@ -233,6 +273,7 @@ fn worker_loop(
                     });
                 }
                 let result = ConversionResult {
+                    correction,
                     generation: job.generation,
                     outcomes,
                     elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,

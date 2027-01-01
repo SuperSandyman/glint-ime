@@ -35,7 +35,7 @@ threads = 2
 lm_quant = 3
 
 [typo]
-# Thresholds for the trailing-x heuristic.
+# Confidence thresholds for the optional LightGBM corrector.
 auto = 0.905
 show = 0.40
 

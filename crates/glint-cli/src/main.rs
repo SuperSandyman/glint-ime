@@ -9,13 +9,8 @@ use std::ffi::{CStr, CString};
 use std::time::{Duration, Instant};
 
 use glint_core::config::Config;
-use glint_core::dictionary::MiniDictionary;
-use glint_core::history::History;
 use glint_core::romaji::Composer;
-use glint_core::session::Session;
 use glint_core::types::KeyInput;
-use glint_core::typo::HeuristicTypo;
-use glint_mitsume::{GlintMitsume, ModelSpec};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -98,15 +93,10 @@ fn cmd_convert(args: &[String]) -> i32 {
     let mut config = Config::default();
     config.deadline_ms = deadline_ms;
     config.max_candidates = limit.clamp(1, 16);
-    let spec = ModelSpec::resolve(&lib, &model, config.model_threads, config.model_lm_quant);
-    let adapter = Box::new(GlintMitsume::new(spec));
-    let mut session = Session::new(
-        config,
-        adapter,
-        Box::new(HeuristicTypo::default()),
-        Box::new(MiniDictionary::new()),
-        History::in_memory(true, 100),
-    );
+    config.model_lib_path = lib;
+    config.model_dir = model;
+    config.history_enabled = false;
+    let mut session = glint_ffi::build_session(config);
     session.set_context(&context);
 
     let started = Instant::now();

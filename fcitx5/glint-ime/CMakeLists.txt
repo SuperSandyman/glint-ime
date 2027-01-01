@@ -1,17 +1,27 @@
 cmake_minimum_required(VERSION 3.20)
-project(glint-ime LANGUAGES CXX)
+project(glint-ime LANGUAGES C CXX)
 
 find_package(Fcitx5Core 5.1.23 REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PANEL REQUIRED IMPORTED_TARGET pangocairo wayland-client)
+find_package(Fcitx5ModuleWayland REQUIRED)
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+pkg_get_variable(PROTOCOLS wayland-protocols pkgdatadir)
+set(INPUT_METHOD "${PROTOCOLS}/unstable/input-method/input-method-unstable-v1.xml")
+execute_process(COMMAND "${WAYLAND_SCANNER}" client-header "${INPUT_METHOD}"
+  "${CMAKE_CURRENT_BINARY_DIR}/input-method.h" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${WAYLAND_SCANNER}" private-code "${INPUT_METHOD}"
+  "${CMAKE_CURRENT_BINARY_DIR}/input-method.c" COMMAND_ERROR_IS_FATAL ANY)
 
 set(GLINT_FFI_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../crates/glint-ffi/include")
 if(NOT GLINT_FFI_LIB)
   set(GLINT_FFI_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../../target/debug/libglint_ffi.so")
 endif()
 
-add_library(glint-ime MODULE glint.cpp)
+add_library(glint-ime MODULE glint.cpp "${CMAKE_CURRENT_BINARY_DIR}/input-method.c")
 target_compile_features(glint-ime PRIVATE cxx_std_20)
-target_include_directories(glint-ime PRIVATE "${GLINT_FFI_INCLUDE_DIR}")
-target_link_libraries(glint-ime PRIVATE Fcitx5::Core "${GLINT_FFI_LIB}")
+target_include_directories(glint-ime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${GLINT_FFI_INCLUDE_DIR}")
+target_link_libraries(glint-ime PRIVATE Fcitx5::Core Fcitx5::Module::Wayland PkgConfig::PANEL "${GLINT_FFI_LIB}")
 get_filename_component(GLINT_FFI_DIR "${GLINT_FFI_LIB}" DIRECTORY)
 set_target_properties(glint-ime PROPERTIES
   PREFIX ""

@@ -16,6 +16,16 @@ pub trait ConversionAdapter: Send {
     fn convert(&mut self, request: &ConversionRequest)
         -> Result<Vec<Candidate>, ConversionError>;
 
+    /// Optional correction on the conversion worker, never on the input thread.
+    fn correct(&self, _request: &ConversionRequest) -> Option<crate::typo::TypoResult> {
+        None
+    }
+
+    fn convert_pending(&mut self, request: &ConversionRequest, work: &crate::runtime::Work)
+        -> Result<Vec<Candidate>, ConversionError> {
+        if work.live { self.convert_live(request) } else { self.convert(request) }
+    }
+
     fn convert_live(&mut self, request: &ConversionRequest) -> Result<Vec<Candidate>, ConversionError> {
         self.convert(request)
     }

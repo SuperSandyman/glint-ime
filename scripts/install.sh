@@ -53,11 +53,11 @@ fi
 
 
 echo "== build Rust workspace =="
-cargo build -p glint-cli -p glint-ffi
+cargo build --release -p glint-cli -p glint-ffi -p glint-dict
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/glint-install.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-ffi_lib="$repo_root/target/debug/libglint_ffi.so"
+ffi_lib="$repo_root/target/release/libglint_ffi.so"
 test -f "$ffi_lib"
 
 echo "== build Fcitx5 addon =="
@@ -69,7 +69,8 @@ cmake --build "$tmp/build" --parallel 2 >/dev/null
 cmake --install "$tmp/build" >/dev/null
 
 mkdir -p "$prefix/bin" "$prefix/share/doc/glint-ime" "$prefix/share/glint-ime"
-install -m 755 "$repo_root/target/debug/glint" "$prefix/bin/glint"
+install -m 755 "$repo_root/target/release/glint" "$prefix/bin/glint"
+install -m 755 "$repo_root/target/release/glint-dict" "$prefix/bin/glint-dict"
 install -m 644 LICENSE docs/INSTALL.md docs/UNINSTALL.md docs/MOZC-ROLLBACK.md \
   docs/CONFIG.md docs/LICENSE-POLICY.md "$prefix/share/doc/glint-ime/"
 install -m 644 config/glint-ime.config.example.toml \
@@ -81,6 +82,7 @@ manifest="$prefix/share/glint-ime/install-manifest.txt"
   echo "prefix=$prefix"
   echo "installed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "glint_bin=bin/glint"
+  echo "dict_bin=bin/glint-dict"
   echo "settings_bin=bin/glint-settings"
   echo "settings_desktop=share/applications/glint-settings.desktop"
   echo "addon_so=lib/fcitx5/glint-ime.so"
