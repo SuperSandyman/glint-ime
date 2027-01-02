@@ -1,6 +1,6 @@
 # Glint IME
 
-Linux の Fcitx5 で使える日本語入力メソッドです。ローマ字を入力すると、未確定のかなが入力欄に表示され、変換候補が縦に並びます。変換は手元の CPU で実行します。
+Linux の Fcitx5 または [Wayland 単体](#wayland-単体で使う)で使える日本語入力メソッドです。ローマ字を入力すると、未確定のかなが入力欄に表示され、変換候補が縦に並びます。変換は手元の CPU で実行します。
 
 **v0.1.1 はソースコードでの配布です。** モデルなしでも、かな入力、ユーザー辞書、追加した辞書パックを試せます。文章のかな漢字変換には別途 [Mitsume のエンジンとモデル](docs/INSTALL.md#mitsume) を用意してください。
 
@@ -18,12 +18,33 @@ cd glint-ime
 
 最後のテストは一時プロファイルで Fcitx5 を起動します。普段の入力環境で使うには[インストール手順](docs/INSTALL.md)を参照してください。
 
+## Wayland 単体で使う
+
+Fcitx5 を介さずに起動する場合は、次の手順でビルドと隔離テストができます。
+
+```sh
+./scripts/nix.sh develop .#wayland -c bash -ec '
+  cargo build -p glint-ffi
+  cmake -S wayland -B target/wl -G Ninja
+  cmake --build target/wl
+  python3 wayland/test.py
+'
+```
+
+コンポジターの入力メソッドに `target/wl/glint-wayland` を指定します。最初の seat で input-method-v2 と virtual-keyboard-v1 が揃えば v2 を使い、それ以外では input-method-v1 を使います。v1 の候補表示には input-panel-v1 が必要です。既存の入力メソッドとの同時起動は避けてください。
+
+KDE Plasma で通常の端末から起動してもプロトコルが見えない場合は、`./scripts/nix.sh develop .#wayland -c cmake --install target/wl --prefix "$HOME/.local"` でインストールし、`~/.local/bin` がデスクトップの PATH にある状態で「仮想キーボード」から Glint IME を選びます。
+
+Wayland の独自パネルは Noto Sans CJK JP を優先し、テーマが `auto` なら起動時に KDE のアクセント色を読み取ります。取得できないときは Breeze の青を使います。`GLINT_THEME_ACCENT='#4385ed'` でも指定できます。選択行に語義を表示するには、任意の `$XDG_CONFIG_HOME/glint-ime/meanings.tsv`（既定は `~/.config/glint-ime/meanings.tsv`）に「校正」と「誤りを直し整える」のように表記と説明をタブ区切りで1行ずつ保存してください。
+
+ビルドには wayland-protocols の v1 XML と、[wlroots の protocol ディレクトリ](https://github.com/swaywm/wlroots/tree/0855cdacb2eeeff35849e2e9c4db0aa996d78d10/protocol) から同梱した input-method-v2、virtual-keyboard-v1 の XML を使います。
+
 ## 入力操作
 
 | 操作 | 動作 |
 | --- | --- |
 | ローマ字を入力 | 入力中に最大3件の候補を表示（既定） |
-| Tab または Space | 候補を選択。選択中は現在位置と総数を表示 |
+| Tab または Space | 候補を選択 |
 | ↑ / ↓ | 前後の候補に移動 |
 | Enter | 選択中の候補、または未選択の読みを確定 |
 | Backspace | 末尾のかなを1文字削除。例えば「きょ」は「き」に戻る |

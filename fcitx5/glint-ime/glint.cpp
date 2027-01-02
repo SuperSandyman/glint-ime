@@ -992,7 +992,7 @@ private:
                 hint = "[" + std::to_string(index + 1) + "/" + std::to_string(total) + "]";
             }
             const bool custom = inlinePreedit && panel_.show(ic, surfaces,
-                hint, preview ? -1 : static_cast<int>(selected), preview ? 0 : state.alpha);
+                preview ? -1 : static_cast<int>(selected), preview ? 0 : state.alpha);
             state.customPreview = custom && preview;
             if (custom) {
                 ic->inputPanel().setAuxUp(fcitx::Text());

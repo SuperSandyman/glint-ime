@@ -1,6 +1,6 @@
 #pragma once
 
-#include <pango/pangocairo.h>
+#include "../../wayland/candidate-panel.h"
 #include <sys/mman.h>
 #include <unistd.h>
 #include <wayland_public.h>
@@ -8,26 +8,16 @@
 
 // Use the existing input-method connection. Only the compositor knows the
 // global caret position. Other frontends keep Fcitx's normal input panel.
-class GlintPanel {
-    using Color = uint32_t;
-    Color background_, foreground_, selection_, text_, border_, accent_;
+class GlintPanel : public CandidatePanel {
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::WaylandConnectionCreated>> created_;
     std::unique_ptr<fcitx::HandlerTableEntry<fcitx::WaylandConnectionClosed>> closed_;
     wl_display *display_ = nullptr;
     fcitx::FocusGroup *group_ = nullptr;
     wl_registry *registry_ = nullptr;
     wl_compositor *compositor_ = nullptr;
-    wl_shm *shm_ = nullptr;
     zwp_input_panel_v1 *panel_ = nullptr;
-    wl_surface *window_ = nullptr;
     zwp_input_panel_surface_v1 *role_ = nullptr;
     fcitx::InputContext *owner_ = nullptr;
-    std::vector<std::string> rows_;
-    std::string hint_;
-    int selected_ = -1, width_ = 0, height_ = 0, rowHeight_ = 0;
-    double alpha_ = 0;
-
-
     void disconnect() {
         if (owner_) hide(owner_);
         if (panel_) zwp_input_panel_v1_destroy(std::exchange(panel_, nullptr));
@@ -48,72 +38,6 @@ class GlintPanel {
         bind(p.compositor_, wl_compositor_interface);
         bind(p.shm_, wl_shm_interface);
         bind(p.panel_, zwp_input_panel_v1_interface);
-    }
-
-    static void color(cairo_t *cr, Color c, double alpha = 1) {
-        cairo_set_source_rgba(cr, (c >> 16) / 255., ((c >> 8) & 255) / 255., (c & 255) / 255., alpha);
-    }
-
-    bool paint() {
-        const int stride = width_ * 4, size = stride * height_;
-        int fd = memfd_create("glint-panel", MFD_CLOEXEC);
-        if (fd < 0) return false;
-        if (ftruncate(fd, size)) { close(fd); return false; }
-        auto *pixels = static_cast<unsigned char *>(mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
-        if (pixels == MAP_FAILED) { close(fd); return false; }
-        auto *pool = wl_shm_create_pool(shm_, fd, size);
-        close(fd);
-        auto *buffer = wl_shm_pool_create_buffer(pool, 0, width_, height_, stride, WL_SHM_FORMAT_ARGB8888);
-        wl_shm_pool_destroy(pool);
-        auto *surface = cairo_image_surface_create_for_data(pixels, CAIRO_FORMAT_ARGB32, width_, height_, stride);
-        auto *cr = cairo_create(surface);
-        cairo_push_group(cr);
-        color(cr, background_);
-        cairo_paint(cr);
-        color(cr, border_);
-        cairo_rectangle(cr, .5, .5, width_-1, height_-1);
-        cairo_stroke(cr);
-        auto *layout = pango_cairo_create_layout(cr);
-        auto *font = pango_font_description_from_string("Sans");
-        pango_font_description_set_absolute_size(font, rowHeight_ * .53 * PANGO_SCALE);
-        pango_layout_set_font_description(layout, font);
-        pango_font_description_free(font);
-        pango_layout_set_width(layout, (width_ - 24) * PANGO_SCALE);
-        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_MIDDLE);
-        pango_layout_set_single_paragraph_mode(layout, true);
-        for (int i = -1; i < int(rows_.size()); ++i) {
-            int y = (i+1)*rowHeight_;
-            bool active = i >= 0 && i == selected_;
-            if (active) {
-                color(cr, selection_);
-                cairo_rectangle(cr, 4, y, width_-8, rowHeight_);
-                cairo_fill(cr);
-                color(cr, foreground_, alpha_);
-                cairo_rectangle(cr, 4, y, width_-8, rowHeight_);
-                cairo_fill(cr);
-            }
-            color(cr, active ? text_ : foreground_);
-            pango_layout_set_text(layout, i < 0 ? hint_.c_str() : rows_[i].c_str(), -1);
-            int h;
-            pango_layout_get_pixel_size(layout, nullptr, &h);
-            cairo_move_to(cr, 12, y + (rowHeight_-h)/2.);
-            pango_cairo_show_layout(cr, layout);
-        }
-        color(cr, accent_);
-        cairo_rectangle(cr, 5, rowHeight_-2, width_-10, 2);
-        cairo_fill(cr);
-        g_object_unref(layout);
-        cairo_pop_group_to_source(cr);
-        cairo_paint(cr);
-        cairo_destroy(cr);
-        cairo_surface_destroy(surface);
-        munmap(pixels, size);
-        wl_surface_attach(window_, buffer, 0, 0);
-        wl_surface_damage(window_, 0, 0, width_, height_);
-        wl_surface_commit(window_);
-        // One immutable allocation per frame. The compositor retains its mapping.
-        wl_buffer_destroy(buffer);
-        return true;
     }
 
 public:
@@ -137,17 +61,6 @@ public:
         wl_registry_add_listener(registry_, &listener, this);
     }
     ~GlintPanel() { disconnect(); }
-    void theme(const std::string &id) {
-        auto get = [&](const char *role) {
-            char *hex = glint_theme_color(id.c_str(), role);
-            Color c = hex && *hex == '#' ? std::strtoul(hex+1, nullptr, 16) : 0;
-            if (hex) glint_string_free(hex);
-            return c;
-        };
-        background_=get("background"); foreground_=get("foreground");
-        selection_=get("selection"); text_=get("selection_text");
-        border_=get("border"); accent_=get("accent");
-    }
     void hide(fcitx::InputContext *ic) {
         if (!owner_ || owner_ != ic) return;
         owner_=nullptr;
@@ -162,7 +75,7 @@ public:
         }
     }
     bool show(fcitx::InputContext *ic, const std::vector<std::string> &items,
-              const std::string &hint, int selected, double alpha) {
+              int selected, double alpha) {
         const auto &rect = ic->cursorRect();
         if (!ic->hasFocus() || !panel_ || !shm_ || !compositor_ || ic->focusGroup() != group_ ||
             ic->frontendName() != "wayland" ||
@@ -179,20 +92,6 @@ public:
             zwp_input_panel_surface_v1_set_overlay_panel(role_);
         }
         owner_=ic;
-        hint_=hint;
-        selected_=selected;
-        alpha_=alpha;
-        rowHeight_=std::clamp(rect.height()+10, 30, 56);
-        int first=std::max(0,selected)/8*8;
-        rows_.clear();
-        int chars=10;
-        for (int i=first; i<int(items.size()) && i<first+8; ++i) {
-            rows_.push_back((selected<0 ? "" : std::to_string(i+1)+". ")+items[i]);
-            chars=std::max(chars, int(g_utf8_strlen(rows_.back().c_str(), -1)));
-        }
-        selected_-=first;
-        width_=std::min(chars*rowHeight_*3/5+24, 640);
-        height_=(rows_.size()+1)*rowHeight_+5;
-        return paint();
+        return render(items,selected,rect.height()+10,alpha);
     }
 };
