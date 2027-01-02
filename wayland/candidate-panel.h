@@ -14,7 +14,9 @@
 class CandidatePanel {
   protected:
     using Color = uint32_t;
-    Color background_, foreground_, border_, accent_;
+    static constexpr int shadow = 8, padding = 6, gap = 2;
+    Color background_, foreground_, accent_;
+    bool dark_;
     wl_shm *shm_ = nullptr;
     wl_surface *window_ = nullptr;
     std::unordered_map<std::string, std::string> meanings_;
@@ -72,12 +74,33 @@ class CandidatePanel {
             cairo_arc(cr, x + r, y + r, r, G_PI, 3 * G_PI_2);
             cairo_close_path(cr);
         };
-        box(1, 1, width_ - 2, height_ - 2, 9);
-        color(cr, background_, .98);
+        // Leave room in the transparent buffer for a soft, offset shadow.
+        const int w = width_ - shadow * 2, h = height_ - shadow * 2;
+        cairo_save(cr);
+        cairo_translate(cr, shadow, shadow - 3);
+        for (int spread = shadow; spread > 0; --spread) {
+            box(-spread, 3 - spread, w + spread * 2, h + spread * 2, 12 + spread);
+            color(cr, 0, (dark_ ? .009 : .005) * (shadow + 1 - spread));
+            cairo_fill(cr);
+        }
+        box(.5, .5, w - 1, h - 1, 12);
+        color(cr, background_);
         cairo_fill_preserve(cr);
-        color(cr, border_);
-        cairo_set_line_width(cr, 1.3);
+        auto *surface = cairo_pattern_create_linear(0, 0, 0, h);
+        cairo_pattern_add_color_stop_rgba(surface, 0, 1, 1, 1, dark_ ? .055 : .26);
+        cairo_pattern_add_color_stop_rgba(surface, .55, 1, 1, 1, 0);
+        cairo_pattern_add_color_stop_rgba(surface, 1, 0, 0, 0, dark_ ? .08 : .035);
+        cairo_set_source(cr, surface);
+        cairo_fill_preserve(cr);
+        cairo_pattern_destroy(surface);
+
+        auto *rim = cairo_pattern_create_linear(0, 0, 0, 16);
+        cairo_pattern_add_color_stop_rgba(rim, 0, 1, 1, 1, dark_ ? .23 : .9);
+        cairo_pattern_add_color_stop_rgba(rim, 1, 1, 1, 1, dark_ ? .055 : .15);
+        cairo_set_source(cr, rim);
+        cairo_set_line_width(cr, 1);
         cairo_stroke(cr);
+        cairo_pattern_destroy(rim);
         auto *layout = pango_cairo_create_layout(cr);
         auto *font = pango_font_description_from_string("Noto Sans CJK JP, BIZ UDPGothic, Sans");
         pango_layout_set_single_paragraph_mode(layout, true);
@@ -94,51 +117,37 @@ class CandidatePanel {
             pango_cairo_show_layout(cr, layout);
         };
         for (int i = 0; i < int(rows_.size()); ++i) {
-            int y = 4 + i * rowHeight_;
-            bool active = i == selected_;
+            const int y = padding + i * (rowHeight_ + gap);
+            const bool active = i == selected_;
             if (active) {
-                box(4, y, width_ - 8, rowHeight_, 7);
-                auto *wash = cairo_pattern_create_linear(4, y, width_ - 4, y + rowHeight_);
-                for (int stop : {0, 1}) {
-                    cairo_pattern_add_color_stop_rgba(
-                        wash, stop, (accent_ >> 16) / 255., ((accent_ >> 8) & 255) / 255.,
-                        (accent_ & 255) / 255., (stop ? .17 : .35) + alpha_);
-                }
-                cairo_set_source(cr, wash);
-                cairo_pattern_destroy(wash);
-                cairo_fill_preserve(cr);
-                color(cr, accent_, .65);
-                cairo_stroke(cr);
-                // A tapered reflection along the trailing edge.
                 cairo_save(cr);
-                cairo_translate(cr, width_ - 30, y + rowHeight_ - 2);
-                if (hint_.empty()) {
-                    cairo_translate(cr, 6, -8);
-                    cairo_rotate(cr, -.46);
-                }
-                cairo_scale(cr, 23, 2);
+                box(padding, y, w - 2 * padding, rowHeight_, 8);
+                cairo_clip(cr);
+                color(cr, foreground_, dark_ ? .072 : .045);
+                cairo_paint(cr);
+                color(cr, accent_, dark_ ? .16 : .19);
+                cairo_paint(cr);
+
+                // Let the existing glow fade carry a broad reflection across the row.
+                cairo_translate(cr, w * (.76 - 2.6 * alpha_), y);
+                cairo_scale(cr, w * .57, rowHeight_ * 1.55);
                 auto *light = cairo_pattern_create_radial(0, 0, 0, 0, 0, 1);
-                cairo_pattern_add_color_stop_rgba(light, 0, 1, 1, 1, .96);
+                const double intensity = .085 + alpha_ * .55;
+                cairo_pattern_add_color_stop_rgba(light, 0, 1, 1, 1, intensity);
+                cairo_pattern_add_color_stop_rgba(light, .5, 1, 1, 1, intensity * .4);
                 cairo_pattern_add_color_stop_rgba(light, 1, 1, 1, 1, 0);
-                cairo_pattern_add_color_stop_rgba(light, .45, (accent_ >> 16) / 255.,
-                                                  ((accent_ >> 8) & 255) / 255., (accent_ & 255) / 255.,
-                                                  .84);
                 cairo_set_source(cr, light);
                 cairo_paint(cr);
                 cairo_pattern_destroy(light);
                 cairo_restore(cr);
-            } else if (i && i - 1 != selected_) {
-                color(cr, foreground_, .13);
-                cairo_rectangle(cr, 12, y, width_ - 24, 1);
-                cairo_fill(cr);
             }
-            bool preview = selected_ < 0;
-            if (!preview) label(std::to_string(first_ + i + 1), 14, y, 28, .38, .65);
-            int x = preview ? 12 : 42;
-            label(rows_[i], x, y, width_ - x - 12 - (active && !hint_.empty() ? 160 : 0), .51,
-                  preview ? .65 : 1);
-            if (active && !hint_.empty()) label("│ " + hint_, width_ - 168, y, 156, .35, .84);
+            const bool preview = selected_ < 0;
+            if (!preview) label(std::to_string(first_ + i + 1), 17, y, 26, .34, active ? .65 : .5);
+            const int x = preview ? 16 : 44;
+            label(rows_[i], x, y, w - x - 16 - (active && !hint_.empty() ? 160 : 0), .51, 1);
+            if (active && !hint_.empty()) label(hint_, w - 164, y, 148, .36, .82);
         }
+        cairo_restore(cr);
         pango_font_description_free(font);
         g_object_unref(layout);
     }
@@ -158,9 +167,9 @@ class CandidatePanel {
                                                                 : meanings_.end();
         hint_ = it == meanings_.end() ? "" : it->second;
         if (selected >= 0) chars = std::max(chars, hint_.empty() ? 7 : 3);
-        width_ = std::min(640, chars * rowHeight_ * 3 / 5 + (selected < 0 ? 24 : 54) +
-                                   (hint_.empty() ? 0 : 160));
-        height_ = rows_.size() * rowHeight_ + 8;
+        width_ = 2 * shadow + std::min(640, chars * rowHeight_ * 3 / 5 + (selected < 0 ? 32 : 60) +
+                                              (hint_.empty() ? 0 : 160));
+        height_ = 2 * (shadow + padding) + rows_.size() * (rowHeight_ + gap) - gap;
         return paint();
     }
 
@@ -180,8 +189,9 @@ class CandidatePanel {
             return c;
         };
         background_ = get("background");
-        foreground_ = get("foreground");
-        border_ = get("border");
+        const int r = background_ >> 16, g = (background_ >> 8) & 255, b = background_ & 255;
+        dark_ = (299 * r + 587 * g + 114 * b) < 128000;
+        foreground_ = dark_ ? 0xffffff : get("foreground");
         accent_ = get("accent");
     }
 };
